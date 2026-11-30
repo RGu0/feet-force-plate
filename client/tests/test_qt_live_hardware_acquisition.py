@@ -147,6 +147,45 @@ def test_bridge_reports_failure_and_can_retry_same_stage_with_new_worker(qtbot) 
     assert completed[0].committed
 
 
+@pytest.mark.parametrize("first_committed", [False, True])
+def test_bridge_accepts_new_session_after_final_outcome(qtbot, first_committed) -> None:
+    completed: list[object] = []
+    progress: list[int] = []
+    prepared: list[str] = []
+    captures: list[str] = []
+
+    def _capture(session_id: str, gate):
+        captures.append(session_id)
+        gate.observe(_frame_at(10, 0))
+        decision = gate.observe(_frame_at(30, 1))
+        assert gate.begin_stage_commit(decision.window)
+        gate.complete_stage_commit(decision.window)
+        return SimpleNamespace(
+            session_id=session_id,
+            committed=first_committed if session_id == "session-1" else True,
+            stage_windows=gate.snapshot().completed_windows,
+        )
+
+    acquisition = QtLiveHardwareAcquisition(
+        _capture, prepare_session=prepared.append, expected_stage_ids=("one",)
+    )
+    acquisition.set_callbacks(
+        on_progress=progress.append,
+        on_complete=completed.append,
+        on_failure=pytest.fail,
+    )
+
+    for index, session_id in enumerate(("session-1", "session-2"), start=1):
+        acquisition.start_stage(session_id, _stage("one"))
+        qtbot.waitUntil(lambda: len(completed) == index)
+
+    assert prepared == captures == ["session-1", "session-2"]
+    assert [result.session_id for result in completed] == captures
+    assert [result.committed for result in completed] == [first_committed, True]
+    assert [len(result.stage_windows) for result in completed] == [1, 1]
+    assert progress.count(20) == 2
+
+
 def test_bridge_waits_for_durable_merge_before_terminal_progress_and_count(qtbot) -> None:
     boundary_reached = threading.Event()
     release_failure = threading.Event()

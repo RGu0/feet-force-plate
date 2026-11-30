@@ -151,7 +151,7 @@ class QtLiveHardwareAcquisition(QObject):
 
     def _tick(self) -> None:
         snapshot = self._gate.snapshot()
-        if snapshot.stage_id != self._stage_id:
+        if self._stage_id is None or snapshot.stage_id != self._stage_id:
             return
         if snapshot.cancelled:
             self._timer.stop()
@@ -199,6 +199,16 @@ class QtLiveHardwareAcquisition(QObject):
         result = self._capture_result
         if result is None or not self._ui_stages_completed:
             return
-        self._capture_result = None
         self._timer.stop()
+        # Both the worker and the durable stage callbacks have completed. Give
+        # the next session its own gate before handing control back to the UI.
+        self._gate = StageRecordingGate(expected_stage_ids=self._expected_stage_ids)
+        self._session_id = None
+        self._stage_id = None
+        self._stage_duration_seconds = 0
+        self._completed_stages = 0
+        self._stage_completion_delivered = False
+        self._last_elapsed = -1
+        self._ui_stages_completed = False
+        self._capture_result = None
         self._on_complete(result)
