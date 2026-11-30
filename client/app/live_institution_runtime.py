@@ -4,7 +4,13 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from dataclasses import replace
+import json
 from pathlib import Path
+from uuid import UUID
+
+from PySide6.QtCore import QTimer
+from PySide6.QtWidgets import QInputDialog, QLineEdit, QMessageBox
+from techflex_cloud_foundation.contracts.access_control import PlatformLoginRequest
 
 from client.app.heatmap import PhysicalGridOverlay
 from client.app.institution_read_models import InstitutionUiReadModels
@@ -29,6 +35,7 @@ from client.hardware_standardization.dynamic_defect_mask import (
 from client.app.preflight import HardwareLeasePreflight, build_production_preflight
 from client.app.ui_integration import build_connected_ui
 from client.cloud.runtime import AuthenticatedInstitutionSession, ClientAccessRuntime
+from client.reporting.models import BasicReportDocument
 from client.hardware_standardization.live_processing import DoP4864LiveProcessingProfile
 from client.hardware_standardization.runtime import active_hardware_runtime
 from client.local_analysis.display import DisplayRefreshController, LatestDisplayFrameMailbox
@@ -145,6 +152,9 @@ def build_live_institution_runtime(
     payload_schema: str,
     event_recorder=None,
     engineering_login: Callable[[str, str], object] | None = None,
+    pending_outbox=None,
+    pending_http_client=None,
+    pending_platform_client_factory=None,
 ):
     """Build the P-01–P-10 UI after P-00 authentication and startup pass."""
 
@@ -202,6 +212,8 @@ def build_live_institution_runtime(
         latest_frames=raw_mailbox,
         formal_upload=formal_upload,
         dynamic_defect_mask_loader=load_authorized_device_dynamic_mask,
+        pending_outbox=pending_outbox,
+        access_token=access_runtime.current_access_token if pending_outbox else None,
     )
     acquisition = QtLiveHardwareAcquisition(
         capture.capture,
@@ -272,11 +284,80 @@ def build_live_institution_runtime(
             "engineering_login": engineering_login,
         },
     )
+    def on_complete(result) -> None:
+        if pending_outbox is not None and result.pending_queued and result.pending_receipt is None:
+            local_id = runtime.controller.current_session_id
+            if local_id is None or UUID(local_id) != UUID(result.acquisition.session_id):
+                return
+            receipt = pending_outbox.receipt(UUID(local_id))
+            if receipt is None:
+                QTimer.singleShot(2000, runtime.controller.window, lambda: on_complete(result))
+                return
+            result = replace(result, pending_receipt=receipt)
+
+        def submit_review(receipt, completed) -> None:
+            controller = runtime.controller
+            window = controller.window
+            prompt = QMessageBox.question(
+                window, "人工判定", "本次采集是否判定为有效？",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No
+                | QMessageBox.StandardButton.Cancel,
+                QMessageBox.StandardButton.Cancel,
+            )
+            if prompt == QMessageBox.StandardButton.Cancel:
+                on_complete(result)
+                return
+            login, accepted = QInputDialog.getText(window, "审核身份", "平台审核账号")
+            if not accepted or not login:
+                on_complete(result)
+                return
+            password, accepted = QInputDialog.getText(
+                window, "审核身份", "平台审核密码", QLineEdit.EchoMode.Password,
+            )
+            if not accepted or not password:
+                on_complete(result)
+                return
+            try:
+                platform = pending_platform_client_factory()
+                try:
+                    reviewer = platform.platform_login(
+                        PlatformLoginRequest(login_name=login, password=password),
+                    )
+                finally:
+                    platform.close()
+                reviewed = pending_http_client.submit_pending_review(
+                    access_runtime.current_access_token(), reviewer.access_token, receipt, completed,
+                    valid=prompt == QMessageBox.StandardButton.Yes,
+                )
+                if reviewed.report_status != "READY":
+                    QMessageBox.information(
+                        window, "审核结果",
+                        "判定已记录。当前没有可发布的报告。",
+                    )
+                    controller.return_from_pending_capture()
+                    return
+                document = BasicReportDocument.from_json(json.dumps(reviewed.report))
+                local_id = controller.current_session_id
+                if local_id is None or UUID(document.session_id) != UUID(local_id):
+                    raise ValueError("reviewed report is not for this capture")
+                sessions.finalize(local_id)
+                institution.save_report(replace(document, session_id=local_id), cloud_published=True)
+                controller.on_acquisition_completed()
+            except Exception:
+                QMessageBox.warning(window, "人工判定", "审核未完成，请检查审核权限或网络后重试。")
+                on_complete(result)
+
+        runtime.controller.on_live_hardware_capture_completed(
+            result, record_attestations=processor.record_attestations,
+            **(
+                {"submit_pending_review": submit_review}
+                if pending_http_client is not None and pending_platform_client_factory is not None else {}
+            ),
+        )
+
     acquisition.set_callbacks(
         on_progress=runtime.controller.on_acquisition_elapsed,
-        on_complete=lambda result: runtime.controller.on_live_hardware_capture_completed(
-            result, record_attestations=processor.record_attestations
-        ),
+        on_complete=on_complete,
         on_failure=runtime.controller.on_live_hardware_capture_failed,
     )
     # Keep owned resources reachable for the lifetime of the visible workbench.

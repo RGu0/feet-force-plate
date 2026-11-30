@@ -930,6 +930,19 @@ def compose_authenticated_session(
                 raise RuntimeError(
                     "authenticated live workbench requires a passed startup run"
                 )
+            pending_options = {}
+            if (
+                settings is not None and getattr(settings, "integration_mode", False)
+                and isinstance(upload_runtime, PackagedUploadRuntime)
+                and upload_runtime.pending_outbox is not None
+            ):
+                pending_options = {
+                    "pending_outbox": upload_runtime.pending_outbox,
+                    "pending_http_client": upload_runtime.recovery_client,
+                    "pending_platform_client_factory": lambda: CloudAccessClient(
+                        settings.base_url, verify=settings.verify,
+                    ),
+                }
             live_runtime = live_runtime_builder(
                 session=session,
                 access_runtime=runtime,
@@ -952,6 +965,7 @@ def compose_authenticated_session(
                         ),
                     )
                 ),
+                **pending_options,
             )
             if isinstance(upload_runtime, PackagedUploadRuntime):
                 live_runtime.controller.attach_subject_recovery(

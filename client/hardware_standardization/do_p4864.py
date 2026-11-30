@@ -62,7 +62,7 @@ class DoP4864StandardizationAdapter:
         raw_frames: tuple[RawFrame, ...],
         *,
         baseline_reference: BaselineReference | None = None,
-        processing_matrices: tuple[np.ndarray, ...] | None = None,
+        processing_matrices: tuple[np.ndarray | None, ...] | None = None,
     ) -> StandardizationOutcome:
         if processing_matrices is not None and len(processing_matrices) != len(raw_frames):
             raise ValueError("processing matrices must align with raw frames")
@@ -82,8 +82,11 @@ class DoP4864StandardizationAdapter:
             }[self._specification.payload_value_order]
             processing_values: tuple[float, ...] | None = None
             quality_flags = frame.quality_flags | frozenset({"SOURCE_INTEGRITY_UNVERIFIED"})
-            if processing_matrices is not None:
-                matrix = np.asarray(processing_matrices[index])
+            processing_matrix = (
+                processing_matrices[index] if processing_matrices is not None else None
+            )
+            if processing_matrix is not None:
+                matrix = np.asarray(processing_matrix)
                 if matrix.shape != self._specification.matrix_shape:
                     raise ValueError("processing matrices must match the device matrix shape")
                 processing_values = tuple(

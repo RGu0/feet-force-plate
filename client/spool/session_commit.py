@@ -380,17 +380,20 @@ class ValidSessionStager:
 
     def staged_frames(self) -> tuple[RawFrame, ...]:
         """Seal any buffered data and return verified temporary frames for gating."""
+        return tuple(frame for segment in self.staged_segment_frames() for frame in segment)
 
+    def staged_segment_frames(self) -> tuple[tuple[RawFrame, ...], ...]:
+        """Return verified original frames grouped by their sealed segments."""
         self._ensure_active()
         if self._has_open_frames:
             self._sealed.append(self._writer.close())
             self._has_open_frames = False
         if not self._sealed:
             return ()
-        frames: list[RawFrame] = []
-        for sealed in sorted(self._sealed, key=lambda item: item.segment_index):
-            frames.extend(read_segment(sealed.path, self._key_provider).frames)
-        return tuple(frames)
+        return tuple(
+            read_segment(sealed.path, self._key_provider).frames
+            for sealed in sorted(self._sealed, key=lambda item: item.segment_index)
+        )
 
     def stage_derived_observation(
         self,

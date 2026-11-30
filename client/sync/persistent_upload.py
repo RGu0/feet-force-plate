@@ -12,11 +12,11 @@ import json
 from pathlib import Path
 import re
 import time
-from typing import Any, Protocol
+from typing import Any, Literal, Protocol
 from uuid import UUID
 
 import httpx
-from pydantic import ValidationError
+from pydantic import BaseModel, ValidationError
 from techflex_cloud_foundation import RetryPolicy, SecureTransport
 
 from client.cloud.foundation_compat import foundation_verify
@@ -763,6 +763,19 @@ class _LocalSegment:
     payload: bytes
 
 
+class PendingReviewReceiver(BaseModel):
+    key_id: str
+    public_key_pem: str
+
+
+class PendingReviewStatus(BaseModel):
+    session_id: UUID
+    manifest_sha256: str
+    report_status: Literal["PENDING", "UNAVAILABLE", "READY"]
+    verdict: Literal["VALID", "INVALID"] | None = None
+    report: dict[str, Any] | None = None
+
+
 class HttpIngestionClient:
     """Synchronous production adapter for the cloud ingestion HTTP contract."""
 
@@ -783,6 +796,30 @@ class HttpIngestionClient:
 
     def close(self) -> None:
         self._client.close()
+
+    def pending_review_receiver(self, token: str) -> PendingReviewReceiver:
+        return self._model_request(
+            "GET", "/v1/pending-review/receiver", PendingReviewReceiver, token,
+        )
+
+    def submit_pending_review(
+        self, token: str, reviewer_token: str, receipt: ManifestCompletionResponse,
+        completed: tuple[bool, ...], *, valid: bool,
+    ) -> PendingReviewStatus:
+        result = self._model_request(
+            "POST", f"/v1/sessions/{receipt.session_id}/pending-review", PendingReviewStatus,
+            token, headers={"X-Review-Authorization": f"Bearer {reviewer_token}"},
+            json={
+                "manifest_sha256": receipt.manifest_sha256,
+                "completed": list(completed),
+                "verdict": "VALID" if valid else "INVALID",
+            },
+        )
+        if result.session_id != receipt.session_id or result.manifest_sha256 != receipt.manifest_sha256:
+            raise UploadConflict("cloud review applies to another capture")
+        if result.report_status == "READY" and (result.verdict != "VALID" or result.report is None):
+            raise UploadConflict("cloud review contains an unauthorized report")
+        return result
 
     def get_status(
         self, access_token: str, session_id: UUID

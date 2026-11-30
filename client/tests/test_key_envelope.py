@@ -173,6 +173,33 @@ def test_dual_envelope_blob_codec_keeps_plaintext_out_of_sqlite_value() -> None:
     assert reopened.decrypt(stored, context="subject:42") == b"subject external-id: 123456"
 
 
+def test_server_blob_open_requires_the_expected_recipient_and_capture_context() -> None:
+    vault = _MemoryVault()
+    terminal = KeyringTerminalKeyHandle(
+        service_name="FeetForcePlate.test", account_name="capture-terminal", credential_vault=vault,
+    )
+    server = KeyringTerminalKeyHandle(
+        service_name="FeetForcePlate.test", account_name="integration-server", credential_vault=vault,
+    )
+    codec = DualEnvelopeBlobCodec(
+        server_keyset=ServerKeyset(server.key_id, server.public_key_pem),
+        terminal_key=terminal,
+    )
+    context = "ffp-integration-raw/1:tenant-a:session-a:0"
+    raw = bytes([0, 255, 254, 255])
+    envelope = codec.encrypt(raw, context=context)
+
+    assert DualEnvelopeBlobCodec.decrypt_as_server(
+        envelope, context=context, server_key=server,
+    ) == raw
+    with pytest.raises(ValueError, match="context mismatch"):
+        DualEnvelopeBlobCodec.decrypt_as_server(
+            envelope, context=context.replace("session-a", "session-b"), server_key=server,
+        )
+    with pytest.raises(ValueError, match="recipient mismatch"):
+        DualEnvelopeBlobCodec.decrypt_as_server(envelope, context=context, server_key=terminal)
+
+
 def test_signed_server_keyset_requires_matching_license_bound_terminal() -> None:
     authority = generate_test_keypair()
     encryption = generate_test_keypair()

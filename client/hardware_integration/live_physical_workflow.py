@@ -46,6 +46,9 @@ from client.hardware_standardization.dynamic_defect_mask import (
     DynamicDefectPolicy,
 )
 from client.hardware_standardization.quality import DoP4864HardwareQualityGate
+from client.hardware_standardization.models import BaselineReference
+from client.sync.pending_capture_upload import PendingCaptureOutbox
+from techflex_cloud_foundation.contracts.cloud import ManifestCompletionResponse
 from client.local_analysis.service import (
     ProcessingOutcome,
     ProcessingStatus,
@@ -117,6 +120,8 @@ class LiveAnalysisInputs:
 @dataclass(frozen=True, slots=True)
 class LiveHardwareSessionResult(HardwareSessionResult):
     stage_windows: tuple[CapturedStageWindow, ...] = ()
+    pending_receipt: ManifestCompletionResponse | None = None
+    pending_queued: bool = False
 
 
 class RetryableStageCaptureError(RuntimeError):
@@ -150,6 +155,7 @@ class _LiveCaptureState:
     gate: StageRecordingGate
     stager: ValidSessionStager
     quality_gate: DoP4864HardwareQualityGate
+    baseline_reference: BaselineReference
     attempt_versions: dict[str, str]
     integrity_events: list[AcquisitionIntegrityEvent]
     reconstructed_frames: list[RawFrame]
@@ -272,6 +278,8 @@ class LivePhysicalCapture:
         read_size: int = FRAME_LENGTH,
         formal_upload: FormalCaptureUpload | None,
         dynamic_defect_mask_loader: Callable[[], DynamicDefectMask] | None = None,
+        pending_outbox: PendingCaptureOutbox | None = None,
+        access_token: Callable[[], str] | None = None,
         monotonic_ns=time.monotonic_ns,
         wall_time_ns=time.time_ns,
     ) -> None:
@@ -300,6 +308,8 @@ class LivePhysicalCapture:
             raise ValueError("maximum no-valid-signal interval must be positive")
         self._storage_append_timeout_s = storage_append_timeout_s
         self._read_size = read_size
+        self._pending_outbox = pending_outbox
+        self._access_token = access_token
         self._formal_upload = formal_upload
         self._dynamic_defect_mask_loader = dynamic_defect_mask_loader
         self._dynamic_defect_policy = DynamicDefectPolicy()
@@ -617,6 +627,7 @@ class LivePhysicalCapture:
                 gate=gate,
                 stager=stager,
                 quality_gate=quality_gate,
+                baseline_reference=reference,
                 attempt_versions=versions,
                 integrity_events=[],
                 reconstructed_frames=[],
@@ -906,7 +917,8 @@ class LivePhysicalCapture:
             reconstructed_frames=tuple(state.reconstructed_frames),
         )
         try:
-            raw_frames = state.stager.staged_frames()
+            raw_segments = state.stager.staged_segment_frames()
+            raw_frames = tuple(frame for segment in raw_segments for frame in segment)
             processing_frames = tuple(
                 sorted(
                     (*raw_frames, *state.reconstructed_frames),
@@ -946,18 +958,45 @@ class LivePhysicalCapture:
                     reason=reason or "hardware quality gate failed",
                     ui_failure=ui_failure,
                 )
+            ended_at_ns = self._wall_time_ns()
+            diagnostic = getattr(decision, "failure_diagnostic", None) or {}
+            receipt = None
+            pending_queued = False
             try:
                 state.stager.preserve_quality_failure(
-                    ended_at_ns=self._wall_time_ns(),
+                    ended_at_ns=ended_at_ns,
                     diagnostic={
                         "reason_codes": reason_codes,
                         "hardware_failure_code": ui_failure.code.value,
-                        "failure": getattr(decision, "failure_diagnostic", None),
+                        "failure": diagnostic,
                     },
                 )
             except Exception as exc:
                 reason = f"failed capture preservation failed: {type(exc).__name__}"
                 ui_failure = finalization_failed()
+            else:
+                with self._state_lock:
+                    prepared = self._prepared_sessions.get(session_id)
+                if (
+                    self._pending_outbox is not None and self._access_token is not None
+                    and prepared is not None and prepared.upload_envelope is not None
+                    and prepared.upload_credential is not None
+                    and len(state.stager.stage_windows) == 4
+                    and diagnostic.get("condition") == "REFERENCE_VOLTAGE_REACHED"
+                    and diagnostic.get("raw_count") == 255
+                ):
+                    try:
+                        receipt = self._pending_outbox.submit(
+                            self._access_token(), prepared.upload_envelope,
+                            prepared.upload_credential, raw_segments,
+                            ended_at=datetime.fromtimestamp(ended_at_ns / 1_000_000_000, UTC),
+                            baseline=state.baseline_reference,
+                            stage_windows=state.stager.stage_windows,
+                        )
+                    except Exception:
+                        # The verified local capture was retained before attempting upload.
+                        receipt = None
+                    pending_queued = self._pending_outbox.queued(prepared.upload_envelope.session_id)
             with self._state_lock:
                 self._states.pop(session_id, None)
             return LiveHardwareSessionResult(
@@ -967,6 +1006,8 @@ class LivePhysicalCapture:
                 False,
                 ui_failure,
                 state.stager.stage_windows,
+                receipt,
+                pending_queued,
             )
         try:
             physical_session = getattr(decision, "physical_session", None)
