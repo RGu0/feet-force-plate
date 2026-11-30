@@ -1,0 +1,36 @@
+[Unit]
+Description=FeetForcePlate 7443 integration capture archive API
+Wants=network-online.target
+After=network-online.target postgresql.service
+
+[Service]
+Type=simple
+User=feetforceplate
+Group=feetforceplate
+WorkingDirectory=/opt/feetforceplate-integration-review/current
+EnvironmentFile=/etc/feetforceplate/seed.env
+ExecStart=/usr/bin/env FEETFORCEPLATE_BIND_HOST=127.0.0.1 FEETFORCEPLATE_BIND_PORT=8744 FEETFORCEPLATE_ARCHIVE_NONVALID_FORCE_PLATE=1 PYTHONDONTWRITEBYTECODE=1 /opt/feetforceplate-integration-review/current/venv/bin/python -m techflex_cloud_foundation.server.seed
+Restart=on-failure
+RestartSec=5s
+TimeoutStopSec=30s
+UMask=0077
+
+NoNewPrivileges=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectSystem=strict
+ProtectHome=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectKernelLogs=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+LockPersonality=true
+CapabilityBoundingSet=
+AmbientCapabilities=
+StateDirectory=feetforceplate-integration-review
+ReadWritePaths=/var/lib/feetforceplate/objects
+ReadWritePaths=/var/lib/feetforceplate/validation-telemetry
+
+[Install]
+WantedBy=multi-user.target

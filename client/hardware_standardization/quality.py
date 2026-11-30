@@ -95,6 +95,7 @@ class DoP4864HardwareQualityGate:
         adapter: DoP4864StandardizationAdapter | None = None,
         dynamic_defect_mask: DynamicDefectMask | None = None,
         dynamic_defect_policy: DynamicDefectPolicy = DynamicDefectPolicy(),
+        repair_saturated_samples: bool = False,
     ) -> None:
         self._adapter = adapter or DoP4864StandardizationAdapter.observed_compact_8bit()
         if baseline_reference.layout_digest != self._adapter.layout.digest:
@@ -105,6 +106,7 @@ class DoP4864HardwareQualityGate:
         self._policy = policy
         self._dynamic_defect_mask = dynamic_defect_mask
         self._dynamic_defect_policy = dynamic_defect_policy
+        self._repair_saturated_samples = repair_saturated_samples
         if dynamic_defect_mask is not None and dynamic_defect_mask.shape != (48, 64):
             raise ValueError("dynamic defect mask must use the DO-P4864 48x64 shape")
 
@@ -130,9 +132,10 @@ class DoP4864HardwareQualityGate:
             for index, mad in enumerate(self._baseline_reference.noise_mad_count)
             if mad > self._policy.maximum_baseline_mad_count
         )
+        known_bad_cells = frozenset(self._row_column(source_index) for source_index in bad)
         repair = repair_sensor_defects(
             tuple(frame.values for frame in frames),
-            known_bad_cells=frozenset(self._row_column(source_index) for source_index in bad),
+            known_bad_cells=known_bad_cells,
             policy=self._policy.sensor_defect_repair_policy(),
         )
         if not repair.valid:
@@ -140,6 +143,35 @@ class DoP4864HardwareQualityGate:
         processing = (
             tuple(frame.values for frame in repair.frames) if repair.any_repairs else None
         )
+        if self._repair_saturated_samples:
+            processing_matrices = []
+            for source, repaired in zip(frames, repair.frames, strict=True):
+                matrix = repaired.values if np.any(repaired.repair_mask) else None
+                saturated = source.values == 255
+                if np.any(saturated):
+                    donors = ~(saturated | repaired.repair_mask)
+                    for row, column in known_bad_cells:
+                        donors[row, column] = False
+                    matrix = np.array(repaired.values, dtype=np.float64, copy=True)
+                    for row, column in np.argwhere(saturated):
+                        rows = slice(max(row - 1, 0), row + 2)
+                        columns = slice(max(column - 1, 0), column + 2)
+                        neighbours = source.values[rows, columns][donors[rows, columns]]
+                        if not neighbours.size:
+                            return HardwareQualityEvaluation(
+                                HardwareDataValidity.INVALID,
+                                ("FORCE_CONVERSION_OR_SATURATION_FAILED",),
+                                failure_diagnostic={
+                                    "condition": "SATURATION_REPAIR_NO_HEALTHY_NEIGHBOURS",
+                                    "frame_source_index": source.source_index,
+                                    "sensor_row": int(row),
+                                    "sensor_column": int(column),
+                                    "raw_count": 255,
+                                },
+                            )
+                        matrix[row, column] = np.median(neighbours)
+                processing_matrices.append(matrix)
+            processing = tuple(processing_matrices)
         outcome = self._adapter.standardize(
             session_id,
             frames,
@@ -199,6 +231,10 @@ class DoP4864HardwareQualityGate:
                 "baseline_rules_version": self._baseline_reference.rules_version,
                 "baseline_threshold_version": self._baseline_reference.threshold_version,
                 "bad_point_policy_version": self._policy.version,
+                "saturation_repair": (
+                    "do-p4864-saturation-spatial-median/1"
+                    if self._repair_saturated_samples else None
+                ),
                 "sensor_defect_repair": {
                     "policy_version": self._policy.version,
                     "median_window": self._policy.median_window,

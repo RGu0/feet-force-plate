@@ -930,6 +930,11 @@ def compose_authenticated_session(
                 raise RuntimeError(
                     "authenticated live workbench requires a passed startup run"
                 )
+            integration_options = (
+                {"integration_raw_archive": True}
+                if settings is not None and getattr(settings, "integration_mode", False)
+                else {}
+            )
             live_runtime = live_runtime_builder(
                 session=session,
                 access_runtime=runtime,
@@ -952,6 +957,7 @@ def compose_authenticated_session(
                         ),
                     )
                 ),
+                **integration_options,
             )
             if isinstance(upload_runtime, PackagedUploadRuntime):
                 live_runtime.controller.attach_subject_recovery(

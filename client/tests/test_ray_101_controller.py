@@ -278,6 +278,29 @@ def test_live_capture_forwards_captured_windows_to_analysis_attestations(qtbot) 
     assert coordinator.state.step is ScreeningStep.BASIC_REPORT
 
 
+def test_closing_the_live_confirmation_records_invalid_and_skips_report(qtbot) -> None:
+    coordinator = _Coordinator()
+    coordinator._state = WorkflowState(
+        step=ScreeningStep.FINALIZING, session_id="physical-session-1",
+    )
+    controller = ApplicationController(coordinator)
+    qtbot.addWidget(controller.window)
+    decisions = []
+
+    controller.on_live_hardware_capture_completed(
+        SimpleNamespace(committed=True, awaiting_local_decision=True, stage_windows=()),
+        record_attestations=lambda *args, **kwargs: None,
+        finalize_local_decision=lambda session_id, outcome: decisions.append(
+            (session_id, outcome.value)
+        ),
+    )
+    assert not decisions
+    controller.window._live_stage_attestation_dialog.reject()
+    assert decisions == [("physical-session-1", "INVALID")]
+    assert coordinator.hardware_failures[-1].code == "E-OPR-001"
+    assert coordinator.state.step is not ScreeningStep.BASIC_REPORT
+
+
 def test_live_capture_preserves_the_hardware_quality_failure_category(qtbot) -> None:
     coordinator = _Coordinator()
     coordinator._state = WorkflowState(
@@ -303,6 +326,49 @@ def test_live_capture_preserves_the_hardware_quality_failure_category(qtbot) -> 
     assert coordinator.hardware_failures[0].operator_message == (
         "压力换算未完成，请检查压力垫后重新检测。"
     )
+
+
+def test_pending_receipt_routes_stage_confirmation_away_from_local_report(qtbot) -> None:
+    from datetime import UTC, datetime
+    from uuid import uuid4
+
+    from techflex_cloud_foundation.contracts.cloud import ManifestCompletionResponse
+
+    session_id = uuid4()
+    coordinator = _Coordinator()
+    coordinator._state = WorkflowState(
+        step=ScreeningStep.FINALIZING, session_id=str(session_id),
+    )
+    controller = ApplicationController(coordinator)
+    qtbot.addWidget(controller.window)
+    receipt = ManifestCompletionResponse(
+        session_id=session_id,
+        ingest_status="INGESTED",
+        manifest_sha256="a" * 64,
+        manifest_object_key="test-object",
+        eligibility_reason="pending quality review",
+        eligibility_policy_version="ffp-pending-completion-eligibility/1",
+        completed_at=datetime.now(UTC),
+    )
+    attended = []
+    review = []
+
+    controller.on_live_hardware_capture_completed(
+        SimpleNamespace(committed=False, pending_receipt=receipt, stage_windows=()),
+        record_attestations=lambda *args, **kwargs: attended.append(args),
+        submit_pending_review=lambda receipt, completed: review.append((receipt, completed)),
+    )
+    dialog = controller.window._live_stage_attestation_dialog
+    from PySide6.QtWidgets import QCheckBox, QLabel, QPushButton
+
+    assert dialog.findChild(QLabel, "pendingCaptureReviewStatus").text() == "待处理"
+    for checkbox in dialog.findChildren(QCheckBox):
+        checkbox.setChecked(True)
+    dialog.findChild(QPushButton, "CONFIRM_LIVE_STAGE_ATTESTATIONS").click()
+
+    assert review == [(receipt, (True, True, True, True))]
+    assert attended == []
+    assert coordinator.state.step is ScreeningStep.FINALIZING
 
 
 def test_retryable_live_stage_worker_error_returns_to_stage_guidance(qtbot) -> None:

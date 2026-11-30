@@ -19,6 +19,7 @@ from client.hardware_standardization.public_export import (
 )
 from client.workflow.protocol import default_standard_protocol
 from techflex_cloud_foundation.contracts.client_sync import FormalUploadEnvelope
+from techflex_cloud_foundation.contracts.cloud import ValidityStatus
 from techflex_cloud_foundation.contracts.capture_grants import CaptureCredential
 
 from .derived_artifact import (
@@ -63,9 +64,14 @@ def read_failed_capture_diagnostic(
 ) -> dict[str, object]:
     if not session_id or Path(session_id).name != session_id or session_id in {".", ".."}:
         raise ValueError("invalid failed capture session ID")
-    record = failed_capture_archive(root) / session_id / _FAILURE_RECORD
+    record = Path(root) / "sessions" / session_id / _FAILURE_RECORD
+    try:
+        encrypted = record.read_bytes()
+    except FileNotFoundError:
+        record = failed_capture_archive(root) / session_id / _FAILURE_RECORD
+        encrypted = record.read_bytes()
     payload = json.loads(
-        codec.decrypt(record.read_bytes(), context=f"failed-capture:{session_id}")
+        codec.decrypt(encrypted, context=f"failed-capture:{session_id}")
     )
     if not isinstance(payload, dict) or payload.get("schema_version") != "failed-capture/1":
         raise ValueError("invalid failed capture diagnostic")
@@ -82,7 +88,9 @@ def read_failed_capture(
     names = diagnostic.get("segment_names")
     if not isinstance(names, list) or not names:
         raise ValueError("failed capture has no segment index")
-    directory = failed_capture_archive(root) / session_id
+    directory = Path(root) / "sessions" / session_id
+    if not (directory / _FAILURE_RECORD).is_file():
+        directory = failed_capture_archive(root) / session_id
     frames: list[RawFrame] = []
     for index, name in enumerate(names):
         if not isinstance(name, str) or Path(name).name != name or name in {".", ".."}:
@@ -355,7 +363,22 @@ class ValidSessionStager:
     def preserve_quality_failure(
         self, *, ended_at_ns: int, diagnostic: dict[str, object]
     ) -> None:
-        """Retain the already sealed capture without creating an uploadable session."""
+        """Retain the capture locally when a durable upload cannot be registered."""
+        self._stage_failure_record(ended_at_ns, diagnostic)
+        self._finished = True
+        _promote_failed_capture(self._root, self.staging_directory)
+
+    def archive_nonvalid(
+        self, *, ended_at_ns: int, diagnostic: dict[str, object],
+        local_quality_outcome: ValidityStatus,
+    ) -> None:
+        """Commit raw segments and their diagnostic with the same upload handoff."""
+        if local_quality_outcome not in {ValidityStatus.INVALID, ValidityStatus.INCOMPLETE}:
+            raise ValueError("a non-valid quality outcome is required")
+        self._stage_failure_record(ended_at_ns, diagnostic)
+        self._commit_capture(ended_at_ns=ended_at_ns, local_quality_outcome=local_quality_outcome)
+
+    def _stage_failure_record(self, ended_at_ns: int, diagnostic: dict[str, object]) -> None:
         self._ensure_active()
         if self._has_open_frames:
             self._sealed.append(self._writer.close())
@@ -375,22 +398,23 @@ class ValidSessionStager:
             context=f"failed-capture:{self._session_id}",
         )
         atomic_write(self.staging_directory / _FAILURE_RECORD, sealed)
-        self._finished = True
-        _promote_failed_capture(self._root, self.staging_directory)
 
     def staged_frames(self) -> tuple[RawFrame, ...]:
         """Seal any buffered data and return verified temporary frames for gating."""
+        return tuple(frame for segment in self.staged_segment_frames() for frame in segment)
 
+    def staged_segment_frames(self) -> tuple[tuple[RawFrame, ...], ...]:
+        """Return verified original frames grouped by their sealed segments."""
         self._ensure_active()
         if self._has_open_frames:
             self._sealed.append(self._writer.close())
             self._has_open_frames = False
         if not self._sealed:
             return ()
-        frames: list[RawFrame] = []
-        for sealed in sorted(self._sealed, key=lambda item: item.segment_index):
-            frames.extend(read_segment(sealed.path, self._key_provider).frames)
-        return tuple(frames)
+        return tuple(
+            read_segment(sealed.path, self._key_provider).frames
+            for sealed in sorted(self._sealed, key=lambda item: item.segment_index)
+        )
 
     def stage_derived_observation(
         self,
@@ -424,16 +448,33 @@ class ValidSessionStager:
         return artifact
 
     def commit_valid(self, *, ended_at_ns: int) -> CommittedValidSession:
+        return self._commit_capture(
+            ended_at_ns=ended_at_ns, local_quality_outcome=ValidityStatus.VALID,
+        )
+
+    def commit_awaiting_local_decision(self, *, ended_at_ns: int) -> CommittedValidSession:
+        return self._commit_capture(
+            ended_at_ns=ended_at_ns, local_quality_outcome=ValidityStatus.UNKNOWN,
+        )
+
+    def _commit_capture(
+        self, *, ended_at_ns: int, local_quality_outcome: ValidityStatus,
+    ) -> CommittedValidSession:
         self._ensure_active()
         self.staged_frames()
         if not self._sealed:
             raise ValueError("cannot commit a session without frames")
+        artifacts = (
+            self._artifacts
+            if local_quality_outcome in {ValidityStatus.VALID, ValidityStatus.UNKNOWN}
+            else ()
+        )
         manifest = write_session_manifest(
             self._staging_root,
             session_id=self._session_id,
             segment_paths=[segment.path for segment in self._sealed],
             key_provider=self._key_provider,
-            local_quality_outcome="VALID",
+            local_quality_outcome=local_quality_outcome.value,
             artifacts=[
                 {
                     "artifact_id": artifact.artifact_id,
@@ -442,7 +483,7 @@ class ValidSessionStager:
                     "relative_path": artifact.path.name,
                     "schema_version": artifact.schema_version,
                 }
-                for artifact in self._artifacts
+                for artifact in artifacts
             ],
         )
         records = tuple(
@@ -465,7 +506,7 @@ class ValidSessionStager:
                 ciphertext_sha256=artifact.ciphertext_sha256,
                 byte_count=artifact.byte_count,
             )
-            for artifact in self._artifacts
+            for artifact in artifacts
         )
         registration = {
             "registration_version": "ffps-valid-session-registration/1",
@@ -476,6 +517,7 @@ class ValidSessionStager:
             "started_at_ns": self._started_at_ns,
             "ended_at_ns": ended_at_ns,
             "manifest_sha256": str(manifest["manifest_sha256"]),
+            "local_quality_outcome": local_quality_outcome.value,
             "upload_envelope": self._encoded_recovery_envelope(),
             "upload_credential": self._encoded_recovery_credential(),
             "segments": [
@@ -521,6 +563,7 @@ class ValidSessionStager:
                 artifacts=artifact_records,
                 upload_envelope=self._upload_envelope,
                 upload_credential=self._upload_credential,
+                local_quality_outcome=local_quality_outcome,
             )
         except Exception:
             os.replace(final, staging)
@@ -678,6 +721,9 @@ class ValidSessionStager:
                     artifacts=artifacts,
                     upload_envelope=upload_envelope,
                     upload_credential=credential,
+                    local_quality_outcome=ValidityStatus(
+                        payload.get("local_quality_outcome", "VALID")
+                    ),
                 )
                 recovered += 1
             registration_path.unlink()

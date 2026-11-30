@@ -6,6 +6,7 @@ from collections.abc import Callable
 from dataclasses import replace
 from pathlib import Path
 
+
 from client.app.heatmap import PhysicalGridOverlay
 from client.app.institution_read_models import InstitutionUiReadModels
 from client.app.report_index_recovery import recover_missing_screening_records
@@ -144,6 +145,7 @@ def build_live_institution_runtime(
     app_version: str,
     payload_schema: str,
     event_recorder=None,
+    integration_raw_archive: bool = False,
     engineering_login: Callable[[str, str], object] | None = None,
 ):
     """Build the P-01–P-10 UI after P-00 authentication and startup pass."""
@@ -202,6 +204,7 @@ def build_live_institution_runtime(
         latest_frames=raw_mailbox,
         formal_upload=formal_upload,
         dynamic_defect_mask_loader=load_authorized_device_dynamic_mask,
+        integration_raw_archive=integration_raw_archive,
     )
     acquisition = QtLiveHardwareAcquisition(
         capture.capture,
@@ -272,11 +275,19 @@ def build_live_institution_runtime(
             "engineering_login": engineering_login,
         },
     )
+    def on_complete(result) -> None:
+        runtime.controller.on_live_hardware_capture_completed(
+            result,
+            record_attestations=processor.record_attestations,
+            **(
+                {"finalize_local_decision": physical_store.finalize_capture_decision}
+                if integration_raw_archive else {}
+            ),
+        )
+
     acquisition.set_callbacks(
         on_progress=runtime.controller.on_acquisition_elapsed,
-        on_complete=lambda result: runtime.controller.on_live_hardware_capture_completed(
-            result, record_attestations=processor.record_attestations
-        ),
+        on_complete=on_complete,
         on_failure=runtime.controller.on_live_hardware_capture_failed,
     )
     # Keep owned resources reachable for the lifetime of the visible workbench.

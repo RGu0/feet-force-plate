@@ -6,6 +6,9 @@ import time
 from typing import Protocol
 
 from PySide6.QtCore import QTimer
+from techflex_cloud_foundation.contracts.cloud import (
+    IngestStatus, ManifestCompletionResponse, ValidityStatus,
+)
 
 from client.hardware_standardization.ports import HardwareUiFailure
 from client.workflow.consent import (
@@ -261,15 +264,48 @@ class ApplicationController:
         self._coordinator.complete_acquisition()
         self.refresh()
 
+    @property
+    def current_session_id(self) -> str | None:
+        return self._coordinator.state.session_id
+
+    def return_from_pending_capture(self) -> None:
+        retain = getattr(self._coordinator, "retain_pending_capture", None)
+        if retain is not None:
+            retain()
+        else:
+            self._coordinator.return_to_workbench()
+        self.refresh()
+
     def on_live_hardware_capture_completed(
         self,
         result: object,
         *,
         record_attestations: Callable[..., None],
+        finalize_local_decision: Callable[[str, ValidityStatus], None] | None = None,
+        submit_pending_review: Callable[
+            [ManifestCompletionResponse, tuple[bool, ...]], None
+        ] | None = None,
     ) -> None:
         """Continue only from a committed worker result and explicit UI attestation."""
 
         state = self._coordinator.state
+        receipt = getattr(result, "pending_receipt", None)
+        if (
+            isinstance(receipt, ManifestCompletionResponse)
+            and receipt.ingest_status is IngestStatus.INGESTED
+            and receipt.eligibility_policy_version == "ffp-pending-completion-eligibility/1"
+            and state.session_id in {str(receipt.session_id), receipt.session_id.hex}
+            and state.step is ScreeningStep.FINALIZING
+        ):
+            self.window.request_live_stage_attestations(
+                on_confirm=(
+                    None if submit_pending_review is None
+                    else lambda completed: submit_pending_review(receipt, completed)
+                ),
+                on_decline=self.return_from_pending_capture,
+                pending_review=True,
+            )
+            return
         if not bool(getattr(result, "committed", False)) or state.session_id is None:
             ui_failure = getattr(result, "ui_failure", None)
             if ui_failure is not None:
@@ -290,16 +326,41 @@ class ApplicationController:
 
         session_id = state.session_id
 
+        def store_local_decision(outcome: ValidityStatus) -> bool:
+            if not getattr(result, "awaiting_local_decision", False):
+                return True
+            try:
+                if finalize_local_decision is None:
+                    raise RuntimeError("local capture decision storage is unavailable")
+                finalize_local_decision(session_id, outcome)
+            except Exception:
+                self._coordinator.handle_hardware_failure(
+                    error=ClientError(
+                        code="E-DAT-102",
+                        operator_message="原始数据已保存，但本次判定未能保存，未生成基础报告",
+                        action=ClientAction.CONTACT_SUPPORT,
+                    )
+                )
+                self.refresh()
+                return False
+            return True
+
         def accept(completed: tuple[bool, ...]) -> None:
+            if len(completed) != 4 or not all(completed):
+                decline()
+                return
             record_attestations(
                 session_id,
                 completed,
                 captured_windows=tuple(result.stage_windows),
             )
-            self._coordinator.complete_acquisition()
-            self.refresh()
+            if store_local_decision(ValidityStatus.VALID):
+                self._coordinator.complete_acquisition()
+                self.refresh()
 
         def decline() -> None:
+            if not store_local_decision(ValidityStatus.INVALID):
+                return
             self._coordinator.handle_hardware_failure(
                 error=ClientError(
                     code="E-OPR-001",

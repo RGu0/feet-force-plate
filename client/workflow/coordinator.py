@@ -170,6 +170,11 @@ class ScreeningCoordinator:
             return
         self._reset_for_new_screening()
 
+    def retain_pending_capture(self) -> None:
+        if self._machine.step is ScreeningStep.FINALIZING and self._session_id is not None:
+            self._sessions.finalize(self._session_id)
+            self._reset_for_new_screening()
+
     def bind_participant(self, *, subject_uuid: str, consent_record_id: str) -> None:
         if not subject_uuid.strip() or not consent_record_id.strip():
             raise ValueError("subject and consent identifiers are required")
@@ -406,7 +411,8 @@ class ScreeningCoordinator:
         if self._machine.step is not ScreeningStep.ACQUIRING or self._session_id is None:
             return False
         session_id = self._session_id
-        self._acquisition.stop(session_id)
+        abandon = getattr(self._acquisition, "abandon", self._acquisition.stop)
+        abandon(session_id)
         self._sessions.mark_incomplete(session_id)
         self._lifecycle_status = LifecycleStatus.CLOSED
         self._validity = SessionValidity.INCOMPLETE

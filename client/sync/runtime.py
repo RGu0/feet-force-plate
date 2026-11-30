@@ -88,13 +88,16 @@ class _RecoverableUploadQueue:
 
 
 class _CoordinatedUploadQueue:
-    def __init__(self, raw_queue, report_copies: ReportCopyUploader) -> None:
+    def __init__(
+        self, raw_queue, report_copies: ReportCopyUploader | None,
+    ) -> None:
         self._raw = raw_queue
         self._copies = report_copies
 
     def upload_next(self, access_runtime: _AccessTokenRuntime):
         result = self._raw.upload_next(access_runtime)
-        self._copies.run_once(access_runtime)
+        if self._copies is not None:
+            self._copies.run_once(access_runtime)
         return result
 
     def recover_escaped_lease(self) -> None:
@@ -258,6 +261,7 @@ def build_packaged_upload_runtime(
                 institution_store.path, key_provider, physical_store,
                 http_client, BasicReportPdfRenderer(),
             )
+        if report_copy_uploader is not None:
             coordinated = _CoordinatedUploadQueue(coordinated, report_copy_uploader)
         scheduler = _UploadScheduler(coordinated, access_runtime)
     except Exception:

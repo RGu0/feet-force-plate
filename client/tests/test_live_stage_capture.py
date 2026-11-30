@@ -169,6 +169,25 @@ def _frame_at(seconds: float, value: int, source_index: int) -> RawFrame:
     )
 
 
+def test_local_quality_repairs_saturation_only_in_derived_values() -> None:
+    frame = _frame_at(1, 40, 0)
+    frame.values.setflags(write=True)
+    frame.values[40, 10] = 255
+    frame.values.setflags(write=False)
+    gate = DoP4864HardwareQualityGate(
+        baseline_reference=_Baseline().reference, repair_saturated_samples=True
+    )
+
+    result = gate.evaluate(session_id="saturation-test", frames=(frame,))
+
+    assert result.validity.value == "VALID"
+    observation = result.physical_session.frames[0]
+    cell_index = 40 + 48 * 10
+    assert frame.values[40, 10] == observation.raw_count[cell_index] == 255
+    assert observation.repaired_count[cell_index] == 40
+    assert observation.estimated_force_n[cell_index] is not None
+
+
 def _capture_fixture(tmp_path, *, hardware=None):
     hardware = hardware or _ControlledHardware()
     key_provider = _KeyProvider()
@@ -482,6 +501,34 @@ def test_close_failure_cannot_override_stage_error_or_keep_worker_claimed(tmp_pa
 
     assert not isinstance(second_outcome, BaseException)
     assert second_outcome.committed
+
+
+def test_abandonment_preserves_original_frames_from_the_open_stage(tmp_path) -> None:
+    from client.spool.session_commit import read_failed_capture
+
+    capture, hardware, keys, _ = _capture_fixture(tmp_path)
+    gate = StageRecordingGate(expected_stage_ids=("eyes-open", "eyes-closed"))
+    gate.open_stage("eyes-open", 20)
+    thread, results = _start_capture(capture, gate)
+    _wait_until(lambda: bool(hardware.connections))
+    transport = hardware.connections[0]
+    transport.push(_frame_at(10, 255, 0))
+    _wait_until(lambda: gate.snapshot().elapsed_seconds == 0 and (
+        tmp_path / "spool" / ".sa"
+    ).exists())
+
+    gate.request_abandonment()
+    transport.disconnect()
+    thread.join(timeout=3)
+
+    assert not thread.is_alive()
+    result = results.get_nowait()
+    assert not isinstance(result, BaseException), result
+    assert result.original_frames_preserved, result.reason
+    diagnostic, frames = read_failed_capture(tmp_path / "spool", session_id="session-1", key_provider=keys)
+    assert diagnostic["partial_stage"]["stage_id"] == "eyes-open"
+    assert len(frames) == 1
+    assert int(frames[0].values[0, 0]) == 255
 
 
 def test_cancel_before_merge_discards_pending_stage_and_allows_retry(

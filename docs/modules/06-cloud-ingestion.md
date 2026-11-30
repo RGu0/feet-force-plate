@@ -72,6 +72,23 @@ tenant/{tenant_uuid}/sessions/{session_uuid}/segments/{index}-{sha256_prefix}.ff
 
 验证通过后原子更新为 `INGESTED` 并发布一次幂等事件。事件发布失败采用事务外盒模式或等价机制重试。
 
+RAY-1041 / RAY-1042 的 integration 待判定足压路径将原始帧回执和质量
+判定分别记录。接收原始帧后显示「待处理」。有权限的人员在检测结束确认页
+提交同一会话的人工判定。数据端把原始计数 `255` 当作待修复坏点，在派生矩阵
+中取同帧 3×3 邻域内正常原始点的中位数。邻点排除 `255`、已知坏点和
+基线不稳定点。一处缺少正常邻点、后续压力换算失败或人工判定无效时，原始
+帧持续保存，报告保持不可用。同一会话已入库、人工判定有效且数据端插值
+和后续处理成功后才可生成报告。稳定的普通采集沿用现有入库路径。
+
+持久化 integration 使用 `python -m cloud.api.integration_review_seed`。此入口需要
+支持 `0024_ffp_pending_review` 的 Foundation 版本和已经配置的接收方密钥句柄。设置
+`FFP_PENDING_REVIEW_ENVIRONMENT=integration`、允许联调的机构 ID 列表
+`FFP_PENDING_REVIEW_TENANTS` 和服务端密钥提供方工厂
+`FFP_PENDING_REVIEW_KEY_PROVIDER`（`module:factory`）。工厂以服务身份返回密钥 ID、
+公钥和解封操作。客户端通过现有受信任的 integration TLS 入口取得公钥。
+人工判定同时核验采集终端和平台 OWNER 身份，并将操作者、时间、会话和清单摘要落库。
+报告与原始清单关联，仍受同意记录和会话暂停限制。
+
 ## 6. 隔离与错误
 
 - 未知模式版本：保留原始数据，进入 `SCHEMA_UNSUPPORTED`；
@@ -109,6 +126,13 @@ staging + fsync + atomic rename 和不可变键；接口保持可替换，规模
 分布式对象存储。License 状态只阻止新会话；既有会话的
 **upload and report access continue**。IP:7443 不是正式商业入口，后者需要
 **domain + public CA + 443**。
+
+## 新采集原始数据归档（RAY-1041、RAY-1042）
+
+客户端上传磁盘上的原始加密分段。上传清单记录同一会话的有效性以及分段摘要，
+归档和回执不改变原始计数。integration 启用原始数据归档后，标为 `INVALID` 或
+`INCOMPLETE` 的足压会话可取得入库回执。此类会话不进入正式分析与报告流程。
+本地诊断仍可读取保留的原始分段。此通道只接收新上传。
 
 ## 本机可控联调
 

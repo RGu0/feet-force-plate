@@ -12,11 +12,11 @@ import json
 from pathlib import Path
 import re
 import time
-from typing import Any, Protocol
+from typing import Any, Literal, Protocol
 from uuid import UUID
 
 import httpx
-from pydantic import ValidationError
+from pydantic import BaseModel, ValidationError
 from techflex_cloud_foundation import RetryPolicy, SecureTransport
 
 from client.cloud.foundation_compat import foundation_verify
@@ -440,9 +440,9 @@ class PersistentUploadQueue:
         if status is not None:
             self._require_status_session(status, envelope.session_id)
             if status.ingest_status is IngestStatus.INGESTED:
-                self._require_valid(status)
+                self._require_matching_quality(status, handoff.local_quality_outcome)
                 return self._confirm(handoff)
-            self._require_continuable(status)
+            self._require_continuable(status, handoff.local_quality_outcome)
 
         if recovery is None:
             subject = self._client.create_subject(
@@ -518,12 +518,12 @@ class PersistentUploadQueue:
             raise UploadRetryable("server status is not yet available")
         self._require_status_session(final_status, envelope.session_id)
         if final_status.ingest_status is not IngestStatus.INGESTED:
-            self._require_continuable(final_status)
+            self._require_continuable(final_status, handoff.local_quality_outcome)
             raise UploadRetryable(
                 "server has not completed manifest ingestion",
                 retry_after_seconds=final_status.retry_after_seconds,
             )
-        self._require_valid(final_status)
+        self._require_matching_quality(final_status, handoff.local_quality_outcome)
         return self._confirm(handoff)
 
     @staticmethod
@@ -539,7 +539,7 @@ class PersistentUploadQueue:
                 for index, item in sorted(local.items())
             ),
             ended_at=datetime.fromtimestamp(handoff.ended_at_ns / 1_000_000_000, UTC),
-            local_quality_outcome=ValidityStatus.VALID,
+            local_quality_outcome=handoff.local_quality_outcome,
         )
 
     def _confirm(self, handoff: SyncHandoff) -> UploadCycleOutcome:
@@ -549,9 +549,11 @@ class PersistentUploadQueue:
         return UploadCycleOutcome.CONFIRMED
 
     @staticmethod
-    def _require_valid(status: SessionStatusResponse) -> None:
-        if status.validity_status is not ValidityStatus.VALID:
-            raise UploadConflict("ingested session is not valid")
+    def _require_matching_quality(
+        status: SessionStatusResponse, expected: ValidityStatus,
+    ) -> None:
+        if status.validity_status is not expected:
+            raise UploadConflict("ingested session quality differs from local capture")
 
     @staticmethod
     def _require_status_session(
@@ -616,15 +618,17 @@ class PersistentUploadQueue:
             raise UploadConflict("server completion has an unexpected ingest status")
 
     @staticmethod
-    def _require_continuable(status: SessionStatusResponse) -> None:
+    def _require_continuable(
+        status: SessionStatusResponse, expected: ValidityStatus,
+    ) -> None:
         if status.ingest_status in {IngestStatus.CONFLICT, IngestStatus.QUARANTINED}:
             raise UploadConflict("server session is not continuable")
         if status.validity_status in {
             ValidityStatus.INVALID,
             ValidityStatus.INCOMPLETE,
             ValidityStatus.FAILED,
-        }:
-            raise UploadConflict("server validity conflicts with local valid session")
+        } and status.validity_status is not expected:
+            raise UploadConflict("server validity conflicts with local capture")
 
     def _transition_failure(
         self, handoff: SyncHandoff, exc: UploadError
@@ -763,6 +767,19 @@ class _LocalSegment:
     payload: bytes
 
 
+class PendingReviewReceiver(BaseModel):
+    key_id: str
+    public_key_pem: str
+
+
+class PendingReviewStatus(BaseModel):
+    session_id: UUID
+    manifest_sha256: str
+    report_status: Literal["PENDING", "UNAVAILABLE", "READY"]
+    verdict: Literal["VALID", "INVALID"] | None = None
+    report: dict[str, Any] | None = None
+
+
 class HttpIngestionClient:
     """Synchronous production adapter for the cloud ingestion HTTP contract."""
 
@@ -783,6 +800,30 @@ class HttpIngestionClient:
 
     def close(self) -> None:
         self._client.close()
+
+    def pending_review_receiver(self, token: str) -> PendingReviewReceiver:
+        return self._model_request(
+            "GET", "/v1/pending-review/receiver", PendingReviewReceiver, token,
+        )
+
+    def submit_pending_review(
+        self, token: str, reviewer_token: str, receipt: ManifestCompletionResponse,
+        completed: tuple[bool, ...], *, valid: bool,
+    ) -> PendingReviewStatus:
+        result = self._model_request(
+            "POST", f"/v1/sessions/{receipt.session_id}/pending-review", PendingReviewStatus,
+            token, headers={"X-Review-Authorization": f"Bearer {reviewer_token}"},
+            json={
+                "manifest_sha256": receipt.manifest_sha256,
+                "completed": list(completed),
+                "verdict": "VALID" if valid else "INVALID",
+            },
+        )
+        if result.session_id != receipt.session_id or result.manifest_sha256 != receipt.manifest_sha256:
+            raise UploadConflict("cloud review applies to another capture")
+        if result.report_status == "READY" and (result.verdict != "VALID" or result.report is None):
+            raise UploadConflict("cloud review contains an unauthorized report")
+        return result
 
     def get_status(
         self, access_token: str, session_id: UUID

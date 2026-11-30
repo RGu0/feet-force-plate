@@ -354,6 +354,65 @@ class PersistentUploadQueueTests(unittest.TestCase):
         self.store.close()
         self.directory.cleanup()
 
+    def test_pending_capture_reuses_encrypted_segments_after_lost_receipt(self) -> None:
+        from client.security.key_envelope import KeyringTerminalKeyHandle
+        from client.sync.pending_capture_artifact import open_capture_segment
+        from client.sync.pending_capture_upload import PendingCaptureOutbox, RECEIPT_POLICY
+        from client.sync.persistent_upload import PendingReviewReceiver
+        from client.tests.test_key_envelope import _MemoryVault
+        from tests.hardware_standardization.test_quality_gate import _baseline
+
+        remote = _IngestionService()
+        vault = _MemoryVault()
+        terminal = KeyringTerminalKeyHandle(
+            service_name="FeetForcePlate.test", account_name="pending-terminal", credential_vault=vault,
+        )
+        server = KeyringTerminalKeyHandle(
+            service_name="FeetForcePlate.test", account_name="pending-server", credential_vault=vault,
+        )
+        remote.pending_review_receiver = lambda _token: PendingReviewReceiver(
+            key_id=server.key_id, public_key_pem=server.public_key_pem.decode("ascii"),
+        )
+        remote.completion_response_factory = lambda session_id, manifest: ManifestCompletionResponse(
+            session_id=session_id, ingest_status=IngestStatus.INGESTED,
+            manifest_sha256=canonical_sha256(manifest), manifest_object_key="test/manifest.json",
+            eligibility_reason="pending review", eligibility_policy_version=RECEIPT_POLICY,
+            completed_at=datetime.now(UTC),
+        )
+        remote.lose_complete_response_once = True
+        tenant = uuid4()
+        root = self.root / "pending"
+
+        def make_outbox():
+            return PendingCaptureOutbox(
+                root, storage_key=self.keys, client=remote, terminal_key=terminal, tenant_id=tenant,
+            )
+
+        raw = _frame(0, 100)
+        raw.values.setflags(write=True)
+        raw.values[40, 10] = 255
+        raw.values.setflags(write=False)
+        credential = CaptureCredential(
+            session_id=self.session_id, kind="grant", token="pending-test-capture-grant",
+        )
+        with self.assertRaises(UploadRetryable):
+            make_outbox().submit(
+                "token", self.envelope, credential, ((raw, _frame(1, 200)),),
+                ended_at=datetime.now(UTC), baseline=_baseline(), stage_windows=(),
+            )
+        stored_bytes = remote.received[0][1]
+        reloaded = make_outbox()
+        self.assertIsNone(reloaded.receipt(self.session_id))
+        reloaded.retry_one(lambda: "token")
+        receipt = reloaded.receipt(self.session_id)
+        self.assertIsNotNone(receipt)
+        self.assertEqual(receipt.session_id, self.session_id)
+        self.assertEqual(remote.received[0][1], stored_bytes)
+        self.assertEqual(len(remote.authorizations), 1)
+        restored = open_capture_segment(tenant, self.session_id, 0, stored_bytes, server_key=server)
+        self.assertEqual(restored.frames[0].values.tobytes(), raw.values.tobytes())
+        self.assertEqual(restored.frames[0].values[40, 10], 255)
+
     def _seal(self, index: int) -> SealedSegment:
         start = index * 10_000_000_000
         writer = ImmutableSegmentWriter(
@@ -372,11 +431,16 @@ class PersistentUploadQueueTests(unittest.TestCase):
     def _commit(
         self, *sealed: SealedSegment, credential=None,
         stored_session_id: str | None = None,
+        local_quality_outcome: ValidityStatus | None = None,
     ) -> None:
         manifest = write_session_manifest(
             self.root / "sessions", session_id=str(self.session_id),
             segment_paths=[item.path for item in sealed], key_provider=self.keys,
-            local_quality_outcome="VALID",
+            local_quality_outcome=(local_quality_outcome or ValidityStatus.VALID).value,
+        )
+        quality = (
+            {} if local_quality_outcome is None
+            else {"local_quality_outcome": local_quality_outcome}
         )
         self.store.commit_valid_session(
             stored_session_id or str(self.session_id),
@@ -397,6 +461,7 @@ class PersistentUploadQueueTests(unittest.TestCase):
                 )
                 for item in sealed
             ),
+            **quality,
         )
 
     def _queue(
@@ -621,6 +686,56 @@ class PersistentUploadQueueTests(unittest.TestCase):
             self.store.sync_handoff_state(str(self.session_id)), "CLOUD_CONFIRMED"
         )
         self.assertTrue(sealed.path.exists())
+
+    def test_invalid_capture_uses_original_segments_and_matching_receipt(self) -> None:
+        sealed = self._seal(0)
+        local_bytes = sealed.path.read_bytes()
+        self._commit(sealed, local_quality_outcome=ValidityStatus.INVALID)
+        remote = _IngestionService()
+        remote.completion_status = SessionStatusResponse(
+            session_id=self.session_id,
+            validity_status=ValidityStatus.INVALID,
+            ingest_status=IngestStatus.INGESTED,
+        )
+
+        outcome = self._queue(remote).upload_next(_Tokens())
+
+        self.assertIs(outcome, UploadCycleOutcome.CONFIRMED)
+        self.assertIs(remote.manifests[0].local_quality_outcome, ValidityStatus.INVALID)
+        self.assertEqual(remote.received[0][1], local_bytes)
+        self.assertEqual(sealed.path.read_bytes(), local_bytes)
+
+    def test_capture_waits_for_local_decision_before_leasing(self) -> None:
+        sealed = self._seal(0)
+        self._commit(sealed, local_quality_outcome=ValidityStatus.UNKNOWN)
+        remote = _IngestionService()
+        self.assertIsNone(self.store.lease_sync_handoff(now_ns=30_000_000_000))
+        self.assertEqual(self.store.session_status(str(self.session_id))[:2], ("CLOSED", "UNKNOWN"))
+
+        self.store.finalize_capture_decision(str(self.session_id), ValidityStatus.INVALID)
+        remote.completion_status = SessionStatusResponse(
+            session_id=self.session_id,
+            validity_status=ValidityStatus.INVALID,
+            ingest_status=IngestStatus.INGESTED,
+        )
+        self.assertIs(self._queue(remote).upload_next(_Tokens()), UploadCycleOutcome.CONFIRMED)
+        self.assertIs(remote.manifests[0].local_quality_outcome, ValidityStatus.INVALID)
+        self.assertEqual(remote.received[0][1], sealed.path.read_bytes())
+
+    def test_restart_archives_an_unanswered_capture_as_incomplete(self) -> None:
+        sealed = self._seal(0)
+        local_bytes = sealed.path.read_bytes()
+        self._commit(sealed, local_quality_outcome=ValidityStatus.UNKNOWN)
+        self.store.close()
+        self.store = StateStore(self.root / "state.sqlite3", SensitiveBlobCodec(self.keys))
+
+        self.assertIsNone(self.store.lease_sync_handoff(now_ns=30_000_000_000))
+        recovery = self.store.recover_interrupted_state(recovered_at_ns=35_000_000_000)
+        self.assertEqual(recovery.sessions_marked_incomplete, 1)
+        handoff = self.store.lease_sync_handoff(now_ns=40_000_000_000)
+        self.assertEqual(handoff.session_id, str(self.session_id))
+        self.assertIs(handoff.local_quality_outcome, ValidityStatus.INCOMPLETE)
+        self.assertEqual(sealed.path.read_bytes(), local_bytes)
 
     def test_wrong_status_session_identity_never_confirms_another_handoff(self) -> None:
         sealed = self._seal(0)
