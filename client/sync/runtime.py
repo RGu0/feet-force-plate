@@ -15,8 +15,6 @@ from client.reporting.pdf import BasicReportPdfRenderer
 
 from .persistent_upload import HttpIngestionClient, PersistentUploadQueue
 from .report_copy import ReportCopyUploader
-from .pending_capture_upload import PendingCaptureOutbox
-from client.security.key_envelope import KeyringTerminalKeyHandle
 
 
 _LOGGER = logging.getLogger(__name__)
@@ -92,18 +90,14 @@ class _RecoverableUploadQueue:
 class _CoordinatedUploadQueue:
     def __init__(
         self, raw_queue, report_copies: ReportCopyUploader | None,
-        pending: PendingCaptureOutbox | None = None,
     ) -> None:
         self._raw = raw_queue
         self._copies = report_copies
-        self._pending = pending
 
     def upload_next(self, access_runtime: _AccessTokenRuntime):
         result = self._raw.upload_next(access_runtime)
         if self._copies is not None:
             self._copies.run_once(access_runtime)
-        if self._pending is not None:
-            self._pending.retry_one(access_runtime.current_access_token)
         return result
 
     def recover_escaped_lease(self) -> None:
@@ -181,7 +175,6 @@ class PackagedUploadRuntime:
         upload_scheduler,
         http_client,
         report_copy_uploader=None,
-        pending_outbox=None,
     ) -> None:
         self._spool_root = Path(spool_root)
         self._key_provider = key_provider
@@ -189,7 +182,6 @@ class PackagedUploadRuntime:
         self._upload_scheduler = upload_scheduler
         self._http_client = http_client
         self._report_copy_uploader = report_copy_uploader
-        self.pending_outbox = pending_outbox
         self._lock = threading.RLock()
         self._started = False
         self._closed = False
@@ -256,7 +248,6 @@ def build_packaged_upload_runtime(
     spool_root = data_root / "spool"
     tracking_store = _LeaseTrackingStore(physical_store)
     report_copy_uploader = None
-    pending_outbox = None
     try:
         queue = PersistentUploadQueue(
             tracking_store,
@@ -270,21 +261,8 @@ def build_packaged_upload_runtime(
                 institution_store.path, key_provider, physical_store,
                 http_client, BasicReportPdfRenderer(),
             )
-        if getattr(settings, "integration_mode", False):
-            tenant_id = UUID(str(session.tenant_id))
-            pending_outbox = PendingCaptureOutbox(
-                spool_root / "pending-integration" / str(tenant_id),
-                storage_key=key_provider, client=http_client,
-                terminal_key=KeyringTerminalKeyHandle(
-                    service_name="FeetForcePlate.IntegrationReview",
-                    account_name=str(session.client_installation_id),
-                ),
-                tenant_id=tenant_id,
-            )
-        if report_copy_uploader is not None or pending_outbox is not None:
-            coordinated = _CoordinatedUploadQueue(
-                coordinated, report_copy_uploader, pending_outbox,
-            )
+        if report_copy_uploader is not None:
+            coordinated = _CoordinatedUploadQueue(coordinated, report_copy_uploader)
         scheduler = _UploadScheduler(coordinated, access_runtime)
     except Exception:
         if report_copy_uploader is not None:
@@ -298,7 +276,6 @@ def build_packaged_upload_runtime(
         upload_scheduler=scheduler,
         http_client=http_client,
         report_copy_uploader=report_copy_uploader,
-        pending_outbox=pending_outbox,
     )
 
 

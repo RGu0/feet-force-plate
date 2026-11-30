@@ -13,7 +13,6 @@ import ssl
 import stat
 import subprocess
 import tempfile
-from urllib.error import HTTPError
 from urllib.parse import urlsplit
 from urllib.request import HTTPSHandler, ProxyHandler, build_opener
 
@@ -21,7 +20,6 @@ INTEGRATION_SITE = Path("/etc/nginx/conf.d/feetforceplate-seed.conf")
 PRODUCTION_SITE = Path("/etc/nginx/conf.d/feetforceplate-production.conf")
 STATE_DIRECTORY = Path("/var/backups/feetforceplate-integration-review")
 REVIEW_BACKEND = "http://127.0.0.1:8744"
-RECEIVER_PATH = "/v1/pending-review/receiver"
 _ACTIVE_PROXY = re.compile(r"(?m)^[ \t]*(proxy_pass[ \t]+)([^;\s]+)([ \t]*;)")
 _LEGACY_BACKEND = "http://127.0.0.1:8743"
 
@@ -108,7 +106,7 @@ def _base_url(value: str, port: int) -> str:
     return value.rstrip("/")
 
 
-def _probe(origin: str, *, ca: Path | None = None, review: bool = False) -> None:
+def _probe(origin: str, *, ca: Path | None = None) -> None:
     opener = build_opener(ProxyHandler({}), HTTPSHandler(
         context=ssl.create_default_context(cafile=str(ca) if ca else None),
     ))
@@ -116,15 +114,6 @@ def _probe(origin: str, *, ca: Path | None = None, review: bool = False) -> None
         result = json.load(response)
         if response.status != 200 or result.get("status") != "ready":
             raise RuntimeError("service is not ready")
-    if review:
-        try:
-            with opener.open(origin + RECEIVER_PATH, timeout=8):
-                pass
-        except HTTPError as error:
-            if error.code in (401, 422):
-                return
-            raise
-        raise RuntimeError("review receiver unexpectedly answered without authentication")
 
 
 def main() -> None:
@@ -174,7 +163,7 @@ def main() -> None:
                 raise RuntimeError("rollback does not match the active integration site")
         else:
             target = integration_proxy_candidate(current.decode()).encode()
-            _probe(REVIEW_BACKEND, review=True)
+            _probe(REVIEW_BACKEND)
         _probe(production_origin)
         if _sha256(_read_regular(PRODUCTION_SITE)) != production:
             raise RuntimeError("production site changed since preflight")
@@ -190,7 +179,7 @@ def main() -> None:
                     os.fsync(stream.fileno())
 
         def verify() -> None:
-            _probe(integration, ca=args.integration_ca, review=not args.rollback)
+            _probe(integration, ca=args.integration_ca)
             _probe(production_origin)
             if _sha256(_read_regular(PRODUCTION_SITE)) != production:
                 raise RuntimeError("production site digest changed during cutover")

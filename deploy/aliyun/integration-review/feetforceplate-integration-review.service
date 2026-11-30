@@ -1,5 +1,5 @@
 [Unit]
-Description=FeetForcePlate 7443 integration review API
+Description=FeetForcePlate 7443 integration capture archive API
 Wants=network-online.target
 After=network-online.target postgresql.service
 
@@ -9,8 +9,7 @@ User=feetforceplate
 Group=feetforceplate
 WorkingDirectory=/opt/feetforceplate-integration-review/current
 EnvironmentFile=/etc/feetforceplate/seed.env
-EnvironmentFile=/etc/feetforceplate/integration-review.env
-ExecStart=/usr/bin/env FEETFORCEPLATE_BIND_HOST=127.0.0.1 FEETFORCEPLATE_BIND_PORT=8744 FFP_PENDING_REVIEW_ENVIRONMENT=integration PYTHONDONTWRITEBYTECODE=1 /opt/feetforceplate-integration-review/current/venv/bin/python -m cloud.api.integration_review_seed
+ExecStart=/usr/bin/env FEETFORCEPLATE_BIND_HOST=127.0.0.1 FEETFORCEPLATE_BIND_PORT=8744 FEETFORCEPLATE_ARCHIVE_NONVALID_FORCE_PLATE=1 PYTHONDONTWRITEBYTECODE=1 /opt/feetforceplate-integration-review/current/venv/bin/python -m techflex_cloud_foundation.server.seed
 Restart=on-failure
 RestartSec=5s
 TimeoutStopSec=30s

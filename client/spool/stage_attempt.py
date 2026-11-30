@@ -145,6 +145,10 @@ class StageAttemptSpool:
         if sealed is not None:
             self._sealed_segments.append(sealed)
 
+    @property
+    def has_frames(self) -> bool:
+        return self._has_open_frames or bool(self._sealed_segments)
+
     def seal(self) -> SealedStageAttempt:
         """Close and return the authenticated provenance-bound stage result."""
 

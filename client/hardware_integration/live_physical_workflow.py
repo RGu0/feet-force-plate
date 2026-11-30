@@ -47,7 +47,6 @@ from client.hardware_standardization.dynamic_defect_mask import (
 )
 from client.hardware_standardization.quality import DoP4864HardwareQualityGate
 from client.hardware_standardization.models import BaselineReference
-from client.sync.pending_capture_upload import PendingCaptureOutbox
 from techflex_cloud_foundation.contracts.cloud import ManifestCompletionResponse
 from client.local_analysis.service import (
     ProcessingOutcome,
@@ -65,7 +64,7 @@ from techflex_cloud_foundation.contracts.client_sync import (
     RAW_SEGMENT_PAYLOAD_SCHEMA,
     FormalUploadEnvelope,
 )
-from techflex_cloud_foundation.contracts.cloud import SessionVersions, TestProtocol
+from techflex_cloud_foundation.contracts.cloud import SessionVersions, TestProtocol, ValidityStatus
 
 
 @dataclass(frozen=True, slots=True)
@@ -122,6 +121,8 @@ class LiveHardwareSessionResult(HardwareSessionResult):
     stage_windows: tuple[CapturedStageWindow, ...] = ()
     pending_receipt: ManifestCompletionResponse | None = None
     pending_queued: bool = False
+    awaiting_local_decision: bool = False
+    original_frames_preserved: bool = False
 
 
 class RetryableStageCaptureError(RuntimeError):
@@ -278,8 +279,7 @@ class LivePhysicalCapture:
         read_size: int = FRAME_LENGTH,
         formal_upload: FormalCaptureUpload | None,
         dynamic_defect_mask_loader: Callable[[], DynamicDefectMask] | None = None,
-        pending_outbox: PendingCaptureOutbox | None = None,
-        access_token: Callable[[], str] | None = None,
+        integration_raw_archive: bool = False,
         monotonic_ns=time.monotonic_ns,
         wall_time_ns=time.time_ns,
     ) -> None:
@@ -308,8 +308,7 @@ class LivePhysicalCapture:
             raise ValueError("maximum no-valid-signal interval must be positive")
         self._storage_append_timeout_s = storage_append_timeout_s
         self._read_size = read_size
-        self._pending_outbox = pending_outbox
-        self._access_token = access_token
+        self._integration_raw_archive = integration_raw_archive
         self._formal_upload = formal_upload
         self._dynamic_defect_mask_loader = dynamic_defect_mask_loader
         self._dynamic_defect_policy = DynamicDefectPolicy()
@@ -464,9 +463,18 @@ class LivePhysicalCapture:
                             connection.transport.close()
                         except Exception:
                             pass
+        except RetryableStageCaptureError:
+            if gate.snapshot().abandoned:
+                with self._state_lock:
+                    abandoned_state = self._states.get(session_id)
+                if abandoned_state is not None:
+                    return self._archive_abandoned_capture(session_id, abandoned_state)
+            raise
         finally:
             with self._state_lock:
                 self._active_workers.discard(session_id)
+                if gate.snapshot().abandoned:
+                    self._prepared_sessions.pop(session_id, None)
 
     @staticmethod
     def _wait_for_open_stage(gate: StageRecordingGate) -> None:
@@ -474,7 +482,7 @@ class LivePhysicalCapture:
 
         while True:
             snapshot = gate.snapshot()
-            if snapshot.cancelled:
+            if snapshot.cancelled or snapshot.abandoned:
                 raise RetryableStageCaptureError("current stage capture was cancelled")
             if snapshot.stage_id is not None and not snapshot.stage_complete:
                 return
@@ -555,6 +563,7 @@ class LivePhysicalCapture:
                 baseline_reference=reference,
                 dynamic_defect_mask=dynamic_defect_mask,
                 dynamic_defect_policy=self._dynamic_defect_policy,
+                repair_saturated_samples=self._integration_raw_archive,
             )
             versions = {
                 "institution_live": "institution-live-ui/1",
@@ -836,11 +845,15 @@ class LivePhysicalCapture:
                     stage_reconstructed_frames = []
                     current_stage_id = None
                     reset_stage_continuity_state()
+                    if gate.snapshot().abandoned:
+                        return self._archive_abandoned_capture(session_id, state)
                     if decision.session_complete:
                         operation = "FINALIZE"
                         return self._finalize_session(session_id, state)
                     return None
         except TransportDisconnected as exc:
+            if gate.snapshot().abandoned:
+                return self._archive_abandoned_capture(session_id, state, attempt=attempt)
             reason = f"transport disconnected: {exc}"
             self._discard_retryable_attempt(
                 gate,
@@ -850,6 +863,8 @@ class LivePhysicalCapture:
             )
             raise RetryableStageCaptureError(reason) from exc
         except RetryableStageCaptureError as exc:
+            if gate.snapshot().abandoned:
+                return self._archive_abandoned_capture(session_id, state, attempt=attempt)
             self._discard_retryable_attempt(
                 gate,
                 attempt=attempt,
@@ -876,6 +891,8 @@ class LivePhysicalCapture:
                 self._states.pop(session_id, None)
             raise
         except Exception as exc:
+            if gate.snapshot().abandoned:
+                return self._archive_abandoned_capture(session_id, state, attempt=attempt)
             reason = (
                 f"stage capture failed at {operation}: "
                 f"{type(exc).__name__}: {exc}"
@@ -887,6 +904,43 @@ class LivePhysicalCapture:
                 reason=reason,
             )
             raise RetryableStageCaptureError(reason) from exc
+
+    def _archive_abandoned_capture(
+        self, session_id: str, state: _LiveCaptureState,
+        *, attempt: StageAttemptSpool | None = None,
+    ) -> LiveHardwareSessionResult:
+        diagnostic: dict[str, object] = {}
+        complete_frame_count = sum(window.frame_count for window in state.stager.stage_windows)
+        partial_frame_count = 0
+        if attempt is not None and attempt.has_frames:
+            partial = attempt.seal()
+            for frame in partial.frames:
+                state.stager.append(frame)
+            partial_frame_count = len(partial.frames)
+            diagnostic["partial_stage"] = {
+                "stage_id": partial.stage_id,
+                "frame_count": partial_frame_count,
+                "first_monotonic_ns": partial.frames[0].host_monotonic_ns,
+                "last_monotonic_ns": partial.frames[-1].host_monotonic_ns,
+            }
+        reason = "operator stopped acquisition"
+        result = self._preserve_final_session_failure(
+            session_id,
+            state,
+            AcquisitionResult(
+                session_id=session_id,
+                outcome=AcquisitionOutcome.INCOMPLETE,
+                frames_stored=complete_frame_count + partial_frame_count,
+                reason=reason,
+            ),
+            reason=reason,
+            ui_failure=processing_failed(),
+            diagnostic=diagnostic,
+            local_quality_outcome=ValidityStatus.INCOMPLETE,
+        )
+        if attempt is not None and result.original_frames_preserved:
+            attempt.discard(reason="archived as an incomplete capture")
+        return result
 
     @staticmethod
     def _discard_retryable_attempt(
@@ -926,7 +980,7 @@ class LivePhysicalCapture:
                 )
             )
         except Exception as exc:
-            return self._discard_final_session(
+            return self._preserve_final_session_failure(
                 session_id,
                 state,
                 acquisition,
@@ -938,7 +992,7 @@ class LivePhysicalCapture:
                 session_id=session_id, frames=processing_frames
             )
         except Exception as exc:
-            return self._discard_final_session(
+            return self._preserve_final_session_failure(
                 session_id,
                 state,
                 acquisition,
@@ -949,65 +1003,16 @@ class LivePhysicalCapture:
         reason_codes = tuple(getattr(decision, "reasons", ()))
         reason = "; ".join(reason_codes) or None
         if decision_value == SessionValidity.INVALID.value:
-            ui_failure = from_quality_reasons(reason_codes, fallback_reason=reason)
-            if self._formal_upload is None:
-                return self._discard_final_session(
-                    session_id,
-                    state,
-                    acquisition,
-                    reason=reason or "hardware quality gate failed",
-                    ui_failure=ui_failure,
-                )
-            ended_at_ns = self._wall_time_ns()
-            diagnostic = getattr(decision, "failure_diagnostic", None) or {}
-            receipt = None
-            pending_queued = False
-            try:
-                state.stager.preserve_quality_failure(
-                    ended_at_ns=ended_at_ns,
-                    diagnostic={
-                        "reason_codes": reason_codes,
-                        "hardware_failure_code": ui_failure.code.value,
-                        "failure": diagnostic,
-                    },
-                )
-            except Exception as exc:
-                reason = f"failed capture preservation failed: {type(exc).__name__}"
-                ui_failure = finalization_failed()
-            else:
-                with self._state_lock:
-                    prepared = self._prepared_sessions.get(session_id)
-                if (
-                    self._pending_outbox is not None and self._access_token is not None
-                    and prepared is not None and prepared.upload_envelope is not None
-                    and prepared.upload_credential is not None
-                    and len(state.stager.stage_windows) == 4
-                    and diagnostic.get("condition") == "REFERENCE_VOLTAGE_REACHED"
-                    and diagnostic.get("raw_count") == 255
-                ):
-                    try:
-                        receipt = self._pending_outbox.submit(
-                            self._access_token(), prepared.upload_envelope,
-                            prepared.upload_credential, raw_segments,
-                            ended_at=datetime.fromtimestamp(ended_at_ns / 1_000_000_000, UTC),
-                            baseline=state.baseline_reference,
-                            stage_windows=state.stager.stage_windows,
-                        )
-                    except Exception:
-                        # The verified local capture was retained before attempting upload.
-                        receipt = None
-                    pending_queued = self._pending_outbox.queued(prepared.upload_envelope.session_id)
-            with self._state_lock:
-                self._states.pop(session_id, None)
-            return LiveHardwareSessionResult(
+            return self._preserve_final_session_failure(
+                session_id,
+                state,
                 acquisition,
-                SessionValidity.INVALID,
-                reason or "hardware quality gate failed",
-                False,
-                ui_failure,
-                state.stager.stage_windows,
-                receipt,
-                pending_queued,
+                reason=reason or "hardware quality gate failed",
+                ui_failure=from_quality_reasons(reason_codes, fallback_reason=reason),
+                diagnostic={
+                    "reason_codes": reason_codes,
+                    "failure": getattr(decision, "failure_diagnostic", None) or {},
+                },
             )
         try:
             physical_session = getattr(decision, "physical_session", None)
@@ -1039,9 +1044,13 @@ class LivePhysicalCapture:
                 state.stager.stage_derived_observation(
                     physical_session, processing_metadata=processing_metadata
                 )
-            state.stager.commit_valid(ended_at_ns=self._wall_time_ns())
+            ended_at_ns = self._wall_time_ns()
+            if self._integration_raw_archive:
+                state.stager.commit_awaiting_local_decision(ended_at_ns=ended_at_ns)
+            else:
+                state.stager.commit_valid(ended_at_ns=ended_at_ns)
         except Exception as exc:
-            return self._discard_final_session(
+            return self._preserve_final_session_failure(
                 session_id,
                 state,
                 acquisition,
@@ -1057,9 +1066,10 @@ class LivePhysicalCapture:
             True,
             None,
             state.stager.stage_windows,
+            awaiting_local_decision=self._integration_raw_archive,
         )
 
-    def _discard_final_session(
+    def _preserve_final_session_failure(
         self,
         session_id: str,
         state: _LiveCaptureState,
@@ -1067,12 +1077,40 @@ class LivePhysicalCapture:
         *,
         reason: str,
         ui_failure,
+        diagnostic: dict[str, object] | None = None,
+        local_quality_outcome: ValidityStatus = ValidityStatus.INVALID,
     ) -> LiveHardwareSessionResult:
+        ended_at_ns = self._wall_time_ns()
+        diagnostic = {
+            "reason_codes": (reason,),
+            "hardware_failure_code": ui_failure.code.value,
+            **(diagnostic or {}),
+        }
+        original_frames_preserved = False
         try:
-            state.stager.discard(reason=reason)
-        except Exception as cleanup_error:
+            if self._formal_upload is None or not self._integration_raw_archive:
+                state.stager.preserve_quality_failure(
+                    ended_at_ns=ended_at_ns, diagnostic=diagnostic,
+                )
+            else:
+                try:
+                    state.stager.archive_nonvalid(
+                        ended_at_ns=ended_at_ns, diagnostic=diagnostic,
+                        local_quality_outcome=local_quality_outcome,
+                    )
+                except Exception as upload_registration_error:
+                    state.stager.preserve_quality_failure(
+                        ended_at_ns=ended_at_ns, diagnostic=diagnostic,
+                    )
+                    reason = (
+                        f"{reason}; upload registration failed: "
+                        f"{type(upload_registration_error).__name__}"
+                    )
+            original_frames_preserved = True
+        except Exception as preservation_error:
             reason = (
-                f"{reason}; temporary cleanup failed: {type(cleanup_error).__name__}"
+                f"{reason}; raw capture preservation failed: "
+                f"{type(preservation_error).__name__}"
             )
         with self._state_lock:
             self._states.pop(session_id, None)
@@ -1083,6 +1121,7 @@ class LivePhysicalCapture:
             False,
             ui_failure,
             state.stager.stage_windows,
+            original_frames_preserved=original_frames_preserved,
         )
 
 

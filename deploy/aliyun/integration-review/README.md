@@ -1,4 +1,4 @@
-# integration 7443 审核服务部署
+# Integration 7443 原始采集归档部署
 
 当前主机的 7443 与 443 站点都指向 `127.0.0.1:8743`。新增独立服务在
 `127.0.0.1:8744`，只更新 `/etc/nginx/conf.d/feetforceplate-seed.conf` 的五条代理。
@@ -6,22 +6,17 @@
 
 ## 启动候选服务
 
-1. 按审查通过的提交准备产品源码和依赖。候选 Linux 运行时须使用包含
-   `0024_ffp_pending_review` 的 Foundation 已核验发布产物，记录两个提交、
-   依赖锁和归档摘要。将版本目录和独立的 `venv` 放在
-   `/opt/feetforceplate-integration-review`，令其 `current` 指向核验版本。
-2. 保持现有 seed 环境只读。在仅服务用户和管理员可读的
-   `/etc/feetforceplate/integration-review.env` 配置
-   `FFP_PENDING_REVIEW_TENANTS`（专用联调机构 UUID 列表）和
-   `FFP_PENDING_REVIEW_KEY_PROVIDER`（现有受管密钥工厂 `module:factory`）。
-   工厂以服务身份访问密钥，提供公钥、密钥 ID 和解封操作。
-3. 用候选 Foundation 迁移入口核对 seed 数据库安装账本并按现有备份流程取备份。
-   本次预期变更为新增审核表和相应权限。如候选显示其他待迁移项，先核对已部署
-   版本和迁移范围。通过既有 `python -m techflex_cloud_foundation.schema` 入口部署
-   迁移。代理回滚后，保留审核表和审计记录。
-4. 安装独立的 systemd 单元，执行 `systemd-analyze verify`、`systemctl daemon-reload`
+1. 准备已核验且通过发布检查的 R6 Foundation 发布产物，记录提交、版本和 wheel 摘要。
+   将候选版本与独立 `venv` 放在 `/opt/feetforceplate-integration-review`，
+   令其 `current` 指向核验版本。
+2. 保持现有 seed 环境只读。独立的 systemd 单元为 8744 进程设置
+   `FEETFORCEPLATE_ARCHIVE_NONVALID_FORCE_PLATE=1`。该进程沿用现有上传加密，
+   无需会话解封密钥或额外审核环境文件。先核对种子库的迁移账本与已核验产物。
+   如果候选仍有待执行的迁移，暂停切换并核对迁移范围。
+3. 安装独立单元，执行 `systemd-analyze verify`、`systemctl daemon-reload`
    及 `systemctl start feetforceplate-integration-review.service`。
-   用回环健康检查确认 8744 就绪以及审核公钥端点需要凭据。现有 8743 服务保持运行。
+   先在回环地址用专用联调机构验证新会话的同一清单回执、原始分段摘要、
+   无效状态和正式分析未派发，再切换代理。现有 8743 服务保持运行。
 
 ## 仅切换 7443
 
@@ -57,10 +52,9 @@ sudo venv/bin/python -m cloud.api.integration_review_cutover \
 
 ## 线上核验和现场切换
 
-用专用联调机构和固定的合成四阶段会话，记录会话 ID、清单摘要、各段摘要及原始
-`255` 的位置或计数。重传核对摘要一致。收到同一会话回执后核对确认页显示
-「待处理」，并确认账户未提供审核凭据时无法生成报告。由有权限的用户判定有效，
-核对操作者及判定时间，以及插值和基础报告都属于同一会话。再用独立失败对照会话
-核对无效或缺少正常邻点时报告不可用。
+用专用联调机构验证有效、无效和中途停止三条路径。记录同一会话 ID、清单和分段
+摘要，并在终端比对原始 `255`。有效会话使用本地派生数据出报告，无效或中途停止
+仍按原上传流程归档并取得回执。确认原始分段摘要在重传前后一致，并核对 443
+代理文件摘要和健康状态。7443 仅接收新上传，不读取历史采集。
 
 以上通过后，等待用户确认切换现场客户端，再继续 RAY-969 真机取证。
