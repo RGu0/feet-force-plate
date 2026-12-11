@@ -728,7 +728,7 @@ class InstitutionLocalStore:
         if cursor.rowcount != 1:
             raise KeyError(f"unknown institution session {session_id}")
 
-    def save_report(self, report: BasicReportDocument, *, cloud_published: bool = False) -> None:
+    def save_report(self, report: BasicReportDocument) -> None:
         context = f"report:{report.report_id}:{report.version}"
         document = report.to_json().encode("utf-8")
         lookup = self._lookup("report", report.report_id, str(report.version))
@@ -761,7 +761,7 @@ class InstitutionLocalStore:
                 self.db.execute(
                     """INSERT OR IGNORE INTO institution_report_copy_handoffs
                        (session_id, report_lookup, report_id, version, document_sha256,
-                        idempotency_key, state) VALUES (?,?,?,?,?,?,?)""",
+                        idempotency_key, state) VALUES (?,?,?,?,?,?,'PENDING')""",
                     (report.session_id, lookup,
                      self.codec.encrypt(report.report_id.encode("ascii"),
                                         context=f"report_copy_id:{report.session_id}"),
@@ -769,8 +769,7 @@ class InstitutionLocalStore:
                      hashlib.sha256(document).hexdigest(),
                      "local-basic-copy:" + hashlib.sha256(
                          (report.session_id + ":" + report.report_id).encode("utf-8")
-                     ).hexdigest(),
-                     "CONFIRMED" if cloud_published else "PENDING"),
+                     ).hexdigest()),
                 )
             if tenant_row is not None:
                 record_payload = _json({

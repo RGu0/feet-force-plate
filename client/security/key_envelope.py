@@ -122,25 +122,10 @@ class DualEnvelopeBlobCodec:
         ).encode("utf-8")
 
     def decrypt(self, envelope: bytes, *, context: str) -> bytes:
-        artifact = self._parse(envelope, context=context)
-        return decrypt_for_terminal_handle(artifact, self._terminal_key)
-
-    @classmethod
-    def decrypt_as_server(
-        cls, envelope: bytes, *, context: str, server_key: TerminalKeyHandle,
-    ) -> bytes:
-        """Open an envelope with its configured server recipient and exact scope."""
-        artifact = cls._parse(envelope, context=context)
-        if artifact.server_key_id != server_key.key_id:
-            raise ValueError("dual-envelope server recipient mismatch")
-        return _decrypt_for_key_handle(artifact, artifact.server_wrapped_dek, server_key)
-
-    @classmethod
-    def _parse(cls, envelope: bytes, *, context: str) -> DualRecoveryArtifact:
-        if not envelope.startswith(cls._MAGIC):
+        if not envelope.startswith(self._MAGIC):
             raise ValueError("unsupported dual-envelope blob")
         try:
-            value = json.loads(envelope[len(cls._MAGIC) :].decode("utf-8"))
+            value = json.loads(envelope[len(self._MAGIC) :].decode("utf-8"))
             artifact = DualRecoveryArtifact(
                 version=value["version"],
                 context=value["context"],
@@ -155,9 +140,7 @@ class DualEnvelopeBlobCodec:
             raise ValueError("malformed dual-envelope blob") from exc
         if artifact.context != context:
             raise ValueError("dual-envelope context mismatch")
-        if artifact.version != _ENVELOPE_VERSION:
-            raise ValueError("unsupported envelope version")
-        return artifact
+        return decrypt_for_terminal_handle(artifact, self._terminal_key)
 
 
 class KeyringTerminalKeyHandle:
@@ -336,14 +319,8 @@ def decrypt_for_terminal(artifact: DualRecoveryArtifact, private_key_pem: bytes)
 def decrypt_for_terminal_handle(
     artifact: DualRecoveryArtifact, terminal_key: TerminalKeyHandle
 ) -> bytes:
-    return _decrypt_for_key_handle(artifact, artifact.terminal_wrapped_dek, terminal_key)
-
-
-def _decrypt_for_key_handle(
-    artifact: DualRecoveryArtifact, wrapped_dek: WrappedDataKey, key: TerminalKeyHandle,
-) -> bytes:
     try:
-        dek = key.unwrap_dek(wrapped_dek, context=artifact.context)
+        dek = terminal_key.unwrap_dek(artifact.terminal_wrapped_dek, context=artifact.context)
         return AESGCM(dek).decrypt(
             artifact.nonce, artifact.ciphertext, artifact.context.encode("utf-8")
         )

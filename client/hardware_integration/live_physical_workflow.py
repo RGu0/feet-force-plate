@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import logging
+
 from collections.abc import Callable
 from dataclasses import asdict, dataclass
 from datetime import UTC, datetime
@@ -47,7 +49,6 @@ from client.hardware_standardization.dynamic_defect_mask import (
 )
 from client.hardware_standardization.quality import DoP4864HardwareQualityGate
 from client.hardware_standardization.models import BaselineReference
-from techflex_cloud_foundation.contracts.cloud import ManifestCompletionResponse
 from client.local_analysis.service import (
     ProcessingOutcome,
     ProcessingStatus,
@@ -65,6 +66,8 @@ from techflex_cloud_foundation.contracts.client_sync import (
     FormalUploadEnvelope,
 )
 from techflex_cloud_foundation.contracts.cloud import SessionVersions, TestProtocol, ValidityStatus
+
+_LOGGER = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True, slots=True)
@@ -119,8 +122,6 @@ class LiveAnalysisInputs:
 @dataclass(frozen=True, slots=True)
 class LiveHardwareSessionResult(HardwareSessionResult):
     stage_windows: tuple[CapturedStageWindow, ...] = ()
-    pending_receipt: ManifestCompletionResponse | None = None
-    pending_queued: bool = False
     awaiting_local_decision: bool = False
     original_frames_preserved: bool = False
 
@@ -830,13 +831,14 @@ class LivePhysicalCapture:
                         raise RetryableStageCaptureError(
                             "current stage was cancelled before durable merge"
                         )
-                    operation = "STAGE_DISCARD"
-                    attempt.discard(reason="sealed for final session merge")
-                    attempt = None
                     operation = "STAGE_MERGE"
                     state.stager.append_verified_stage(
                         sealed_attempt, decision.window
                     )
+                    # Only a merged attempt is redundant; keep it until then.
+                    operation = "STAGE_DISCARD"
+                    attempt.discard(reason="sealed for final session merge")
+                    attempt = None
                     gate.complete_stage_commit(decision.window)
                     state.integrity_events.extend(stage_integrity_events)
                     state.reconstructed_frames.extend(stage_reconstructed_frames)
@@ -874,10 +876,7 @@ class LivePhysicalCapture:
         except FinalSessionStorageError as exc:
             reason = f"non-retryable final-session storage failure: {exc}"
             if attempt is not None:
-                try:
-                    attempt.discard(reason=reason)
-                except RuntimeError:
-                    pass
+                self._retain_interrupted_attempt(attempt, reason=reason)
             gate.fail_session()
             try:
                 state.stager.discard(reason=reason)
@@ -950,12 +949,20 @@ class LivePhysicalCapture:
         reason: str,
     ) -> None:
         if attempt is not None:
-            try:
-                attempt.discard(reason=reason)
-            except RuntimeError:
-                pass
+            LivePhysicalCapture._retain_interrupted_attempt(attempt, reason=reason)
         if current_stage_id is not None:
             gate.cancel_current_stage()
+
+    @staticmethod
+    def _retain_interrupted_attempt(
+        attempt: StageAttemptSpool, *, reason: str
+    ) -> None:
+        try:
+            attempt.retain_interrupted(reason=reason)
+        except Exception:
+            # Whatever could not be archived stays in the attempt directory;
+            # nothing removes it, and the capture error must still surface.
+            _LOGGER.exception("interrupted stage attempt could not be archived")
 
     def _finalize_session(
         self, session_id: str, state: _LiveCaptureState

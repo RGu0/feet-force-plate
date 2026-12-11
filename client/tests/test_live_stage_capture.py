@@ -501,6 +501,30 @@ def test_close_failure_cannot_override_stage_error_or_keep_worker_claimed(tmp_pa
     assert second_outcome.committed
 
 
+def test_interrupted_stage_frames_are_retained_locally(tmp_path) -> None:
+    from client.spool.segments import read_segment
+
+    capture, hardware, keys, _ = _capture_fixture(tmp_path)
+    gate = StageRecordingGate(expected_stage_ids=("one",))
+    gate.open_stage("one", duration_seconds=20)
+    thread, results = _start_capture(capture, gate)
+    _wait_until(lambda: bool(hardware.connections))
+    hardware.connections[0].push(_frame_at(10, 255, 0))
+    hardware.connections[0].disconnect()
+    assert isinstance(results.get(timeout=3), RetryableStageCaptureError)
+    thread.join(timeout=1)
+
+    [attempt] = (tmp_path / "spool-interrupted").iterdir()
+    assert (attempt / "interrupted.json").is_file()
+    frames = [
+        frame
+        for segment in attempt.glob("*.ffps")
+        for frame in read_segment(segment, keys).frames
+    ]
+    assert [int(frame.values[0, 0]) for frame in frames] == [255]
+    assert not any((tmp_path / "spool" / ".sa").iterdir())
+
+
 def test_abandonment_preserves_original_frames_from_the_open_stage(tmp_path) -> None:
     from client.spool.session_commit import read_failed_capture
 

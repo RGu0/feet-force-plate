@@ -945,9 +945,8 @@ class ScreeningWindow(QMainWindow):
     def request_live_stage_attestations(
         self,
         *,
-        on_confirm: Callable[[tuple[bool, ...]], None] | None,
+        on_confirm: Callable[[tuple[bool, ...]], None],
         on_decline: Callable[[], None],
-        pending_review: bool = False,
     ) -> None:
         """Ask the supervising operator, in UI, rather than infer stage outcomes."""
 
@@ -959,13 +958,7 @@ class ScreeningWindow(QMainWindow):
         layout = QVBoxLayout(dialog)
         layout.setContentsMargins(28, 28, 28, 28)
         layout.addWidget(QLabel("请由现场工作人员逐段确认"))
-        if pending_review:
-            status = QLabel("待处理")
-            status.setObjectName("pendingCaptureReviewStatus")
-            layout.addWidget(status)
         note = QLabel(
-            "原始数据已接收。人工判定有效且数据端处理成功后才会生成报告。"
-            if pending_review else
             "只有四段均在持续看护下完整完成，且无扶持、失衡或提前睁眼，才会生成基础报告。"
         )
         note.setWordWrap(True)
@@ -983,17 +976,16 @@ class ScreeningWindow(QMainWindow):
             boxes.append(box)
             layout.addWidget(box)
         actions = QHBoxLayout()
-        decline = QPushButton("返回工作台" if pending_review else "未全部完成，不生成报告")
+        decline = QPushButton("未全部完成，不生成报告")
         decline.setObjectName("DECLINE_LIVE_STAGE_ATTESTATIONS")
-        confirm = QPushButton("确认并进入人工判定" if pending_review else "确认并生成基础报告")
+        confirm = QPushButton("确认并生成基础报告")
         confirm.setObjectName("CONFIRM_LIVE_STAGE_ATTESTATIONS")
         confirm.setEnabled(False)
-        if on_confirm is not None:
-            for box in boxes:
-                box.toggled.connect(lambda _checked: confirm.setEnabled(all(item.isChecked() for item in boxes)))
-            confirm.clicked.connect(
-                lambda: (dialog.accept(), on_confirm(tuple(item.isChecked() for item in boxes)))
-            )
+        for box in boxes:
+            box.toggled.connect(lambda _checked: confirm.setEnabled(all(item.isChecked() for item in boxes)))
+        confirm.clicked.connect(
+            lambda: (dialog.accept(), on_confirm(tuple(item.isChecked() for item in boxes)))
+        )
         decline.clicked.connect(dialog.reject)
         dialog.rejected.connect(on_decline)
         actions.addWidget(decline)

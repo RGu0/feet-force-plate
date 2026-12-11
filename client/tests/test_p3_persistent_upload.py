@@ -354,65 +354,6 @@ class PersistentUploadQueueTests(unittest.TestCase):
         self.store.close()
         self.directory.cleanup()
 
-    def test_pending_capture_reuses_encrypted_segments_after_lost_receipt(self) -> None:
-        from client.security.key_envelope import KeyringTerminalKeyHandle
-        from client.sync.pending_capture_artifact import open_capture_segment
-        from client.sync.pending_capture_upload import PendingCaptureOutbox, RECEIPT_POLICY
-        from client.sync.persistent_upload import PendingReviewReceiver
-        from client.tests.test_key_envelope import _MemoryVault
-        from tests.hardware_standardization.test_quality_gate import _baseline
-
-        remote = _IngestionService()
-        vault = _MemoryVault()
-        terminal = KeyringTerminalKeyHandle(
-            service_name="FeetForcePlate.test", account_name="pending-terminal", credential_vault=vault,
-        )
-        server = KeyringTerminalKeyHandle(
-            service_name="FeetForcePlate.test", account_name="pending-server", credential_vault=vault,
-        )
-        remote.pending_review_receiver = lambda _token: PendingReviewReceiver(
-            key_id=server.key_id, public_key_pem=server.public_key_pem.decode("ascii"),
-        )
-        remote.completion_response_factory = lambda session_id, manifest: ManifestCompletionResponse(
-            session_id=session_id, ingest_status=IngestStatus.INGESTED,
-            manifest_sha256=canonical_sha256(manifest), manifest_object_key="test/manifest.json",
-            eligibility_reason="pending review", eligibility_policy_version=RECEIPT_POLICY,
-            completed_at=datetime.now(UTC),
-        )
-        remote.lose_complete_response_once = True
-        tenant = uuid4()
-        root = self.root / "pending"
-
-        def make_outbox():
-            return PendingCaptureOutbox(
-                root, storage_key=self.keys, client=remote, terminal_key=terminal, tenant_id=tenant,
-            )
-
-        raw = _frame(0, 100)
-        raw.values.setflags(write=True)
-        raw.values[40, 10] = 255
-        raw.values.setflags(write=False)
-        credential = CaptureCredential(
-            session_id=self.session_id, kind="grant", token="pending-test-capture-grant",
-        )
-        with self.assertRaises(UploadRetryable):
-            make_outbox().submit(
-                "token", self.envelope, credential, ((raw, _frame(1, 200)),),
-                ended_at=datetime.now(UTC), baseline=_baseline(), stage_windows=(),
-            )
-        stored_bytes = remote.received[0][1]
-        reloaded = make_outbox()
-        self.assertIsNone(reloaded.receipt(self.session_id))
-        reloaded.retry_one(lambda: "token")
-        receipt = reloaded.receipt(self.session_id)
-        self.assertIsNotNone(receipt)
-        self.assertEqual(receipt.session_id, self.session_id)
-        self.assertEqual(remote.received[0][1], stored_bytes)
-        self.assertEqual(len(remote.authorizations), 1)
-        restored = open_capture_segment(tenant, self.session_id, 0, stored_bytes, server_key=server)
-        self.assertEqual(restored.frames[0].values.tobytes(), raw.values.tobytes())
-        self.assertEqual(restored.frames[0].values[40, 10], 255)
-
     def _seal(self, index: int) -> SealedSegment:
         start = index * 10_000_000_000
         writer = ImmutableSegmentWriter(
