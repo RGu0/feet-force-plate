@@ -835,11 +835,15 @@ class LivePhysicalCapture:
                     state.stager.append_verified_stage(
                         sealed_attempt, decision.window
                     )
-                    # Only a merged attempt is redundant; keep it until then.
-                    operation = "STAGE_DISCARD"
-                    attempt.discard(reason="sealed for final session merge")
-                    attempt = None
                     gate.complete_stage_commit(decision.window)
+                    # Only a merged attempt is redundant; keep it until then.
+                    merged, attempt = attempt, None
+                    try:
+                        merged.discard(reason="sealed for final session merge")
+                    except Exception:
+                        # The stage is already merged; a leftover copy must
+                        # not turn it into a retry the stager would refuse.
+                        _LOGGER.exception("merged stage attempt could not be removed")
                     state.integrity_events.extend(stage_integrity_events)
                     state.reconstructed_frames.extend(stage_reconstructed_frames)
                     stage_integrity_events = []

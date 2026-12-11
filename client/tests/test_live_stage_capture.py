@@ -525,6 +525,27 @@ def test_interrupted_stage_frames_are_retained_locally(tmp_path) -> None:
     assert not any((tmp_path / "spool" / ".sa").iterdir())
 
 
+def test_merged_stage_survives_a_failed_attempt_cleanup(tmp_path, monkeypatch) -> None:
+    from client.spool.stage_attempt import StageAttemptSpool
+
+    capture, hardware, _keys, _ = _capture_fixture(tmp_path)
+
+    def locked(self, *, reason: str) -> None:
+        raise PermissionError("file in use")
+
+    monkeypatch.setattr(StageAttemptSpool, "discard", locked)
+    gate = StageRecordingGate(expected_stage_ids=("one",))
+    gate.open_stage("one", duration_seconds=20)
+    thread, results = _start_capture(capture, gate)
+    _wait_until(lambda: len(hardware.connections) == 1)
+    _push_stage(hardware.connections[0], start_s=10, first_value=20, first_source_index=0)
+    outcome = results.get(timeout=3)
+    thread.join(timeout=1)
+
+    assert not isinstance(outcome, BaseException), outcome
+    assert outcome.committed
+
+
 def test_abandonment_preserves_original_frames_from_the_open_stage(tmp_path) -> None:
     from client.spool.session_commit import read_failed_capture
 
