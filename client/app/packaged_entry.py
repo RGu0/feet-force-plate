@@ -16,6 +16,7 @@ from typing import Protocol
 from uuid import UUID, uuid4
 
 from platformdirs import user_data_path
+from PySide6.QtCore import QStandardPaths
 from PySide6.QtWidgets import QApplication, QFileDialog, QWidget
 
 from client.spool.state_store import SensitiveBlobCodec, StateStore
@@ -779,6 +780,32 @@ def _choose_diagnostic_destination() -> Path | None:
     return Path(selected) if selected else None
 
 
+def _choose_pdf_destination() -> Path | None:
+    folder = QStandardPaths.writableLocation(
+        QStandardPaths.StandardLocation.DesktopLocation
+    )
+    name = f"足压基础报告-{datetime.now():%Y%m%d-%H%M}.pdf"
+    selected, _ = QFileDialog.getSaveFileName(
+        None,
+        "导出 PDF 报告",
+        str(Path(folder) / name) if folder else name,
+        "PDF 文件 (*.pdf)",
+    )
+    if not selected:
+        return None
+    destination = Path(selected)
+    if destination.suffix.lower() == ".pdf":
+        return destination
+    # The dialog confirmed overwriting only the name it showed, so a name we
+    # extend ourselves must never replace an existing file.
+    candidate = destination.with_name(f"{destination.name}.pdf")
+    number = 1
+    while candidate.exists():
+        number += 1
+        candidate = destination.with_name(f"{destination.name} ({number}).pdf")
+    return candidate
+
+
 def _platform_family() -> PlatformFamily:
     if sys.platform == "darwin":
         return PlatformFamily.MACOS
@@ -938,7 +965,7 @@ def compose_authenticated_session(
                 physical_store=physical_store,
                 startup_run=startup_run,
                 data_root=data_root,
-                export_destination=_choose_diagnostic_destination,
+                export_destination=_choose_pdf_destination,
                 app_version=APP_VERSION,
                 payload_schema=RAW_SEGMENT_PAYLOAD_SCHEMA,
                 event_recorder=composition.recorder,

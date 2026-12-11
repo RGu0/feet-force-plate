@@ -178,8 +178,13 @@ class ReportConnectedController(ApplicationController):
             if action == "EXPORT_PDF":
                 destination = self._export_destination()
                 if destination is not None:
-                    self._report_documents.export_pdf(report_id, version, destination)
-                    if self._participant is not None:
+                    exported = self._export_with_feedback(
+                        lambda: self._report_documents.export_pdf(
+                            report_id, version, destination
+                        ),
+                        destination,
+                    )
+                    if exported and self._participant is not None:
                         self._participant.record_selected_export(
                             report_id=report_id,
                             report_version=version,
