@@ -13,7 +13,6 @@ from client.hardware_standardization.public_export import (
     export_committed_valid_hardware_session,
 )
 from client.hardware_standardization.quality import (
-    BadPointPolicy,
     DoP4864HardwareQualityGate,
 )
 
@@ -103,12 +102,8 @@ def test_public_export_requires_valid_and_committed_hardware_result() -> None:
     with pytest.raises(PublicPressureExportError, match="committed"):
         export_committed_valid_hardware_session(valid, local_session_committed=False)
 
-    invalid = DoP4864HardwareQualityGate(
-        baseline_reference=_baseline(),
-        policy=BadPointPolicy(known_bad_source_indices=frozenset({100, 101})),
-    ).evaluate(
-        session_id="invalid-session",
-        frames=(_frame(10, timestamp_ns=10, source_index=0),),
+    invalid = DoP4864HardwareQualityGate(baseline_reference=_baseline()).evaluate(
+        session_id="invalid-session", frames=()
     )
     assert invalid.validity.value == "INVALID"
     with pytest.raises(PublicPressureExportError, match="invalid hardware"):

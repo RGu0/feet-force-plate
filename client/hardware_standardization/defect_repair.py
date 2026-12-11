@@ -29,26 +29,21 @@ class SensorRepairMethod(StrEnum):
 
 @dataclass(frozen=True, slots=True)
 class SensorDefectRepairPolicy:
-    """Versioned, conservative rules for repairable board-local defects."""
+    """Versioned rules for repairing board-local defects without rejecting frames."""
 
-    version: str = "sensor-defect-repair/generic-grid/3"
+    version: str = "sensor-defect-repair/generic-grid/4"
     median_window: int = 3
-    maximum_isolated_bad_cells: int = 2
     line_minimum_supported_cells: int = 8
     line_missing_ratio: float = 0.85
     line_support_relative_threshold: float = 0.08
     # Audit only: repairs do not wait for this many matching frames.
     line_minimum_persistent_frames: int = 3
-    maximum_detected_lines_per_frame: int = 1
-    maximum_repaired_fraction_per_frame: float = 0.03
 
     def __post_init__(self) -> None:
         if not self.version:
             raise ValueError("repair policy version is required")
         if self.median_window not in (3, 5):
             raise ValueError("median_window must be 3 or 5")
-        if self.maximum_isolated_bad_cells < 0:
-            raise ValueError("maximum_isolated_bad_cells must not be negative")
         if self.line_minimum_supported_cells < 1:
             raise ValueError("line_minimum_supported_cells must be positive")
         if not 0 < self.line_missing_ratio <= 1:
@@ -57,10 +52,6 @@ class SensorDefectRepairPolicy:
             raise ValueError("line_support_relative_threshold must be within (0, 1]")
         if self.line_minimum_persistent_frames < 1:
             raise ValueError("line_minimum_persistent_frames must be positive")
-        if self.maximum_detected_lines_per_frame < 0:
-            raise ValueError("maximum_detected_lines_per_frame must not be negative")
-        if not 0 < self.maximum_repaired_fraction_per_frame <= 1:
-            raise ValueError("maximum_repaired_fraction_per_frame must be within (0, 1]")
 
 
 @dataclass(frozen=True, slots=True)
@@ -100,26 +91,27 @@ def repair_sensor_defects(
     known_excluded_cells: frozenset[tuple[int, int]] = frozenset(),
     policy: SensorDefectRepairPolicy = SensorDefectRepairPolicy(),
 ) -> SensorDefectRepairResult:
-    """Repair only high-confidence defects before baseline/analysis/display.
+    """Repair defects before baseline/analysis/display without judging validity.
 
-    ``known_bad_cells`` is supplied by baseline/diagnostic evidence and is
-    limited to spatially repairable isolated cells.  ``known_excluded_cells``
-    is an explicit, versioned device/fixture calibration mask for a larger
-    known-bad region: it is set to zero in a separate processing matrix rather
-    than interpolated or silently treated as anatomical contact.  Each incoming
-    frame independently detects a repairable line when a large
-    fraction of an interior row (or column) is low while immediate opposite
-    sides are supported.  A line cell is restored immediately by pairwise
-    directional interpolation across the defect, with a median across the
-    available pairs.  Cross-frame repetition is recorded as audit confidence,
-    not required before repair. Natural contours, sparse gaps, boundaries and
-    multi-line defects therefore remain unmodified or invalidate the frame.
+    ``known_bad_cells`` is supplied by baseline/diagnostic evidence.  Each one
+    takes the median of the nearest healthy cells, searching outwards when the
+    immediate neighbours are bad too; a cell with no healthy donor anywhere
+    keeps its reading.  ``known_excluded_cells`` is an explicit, versioned
+    device/fixture calibration mask: it is set to zero in a separate processing
+    matrix rather than interpolated or silently treated as anatomical contact.
+    Each incoming frame independently detects a line when a large fraction of an
+    interior row (or column) is low while immediate opposite sides are
+    supported, and restores those cells by pairwise directional interpolation.
+    The number, adjacency or extent of defects never invalidates a frame
+    (RAY-1041 R7); only a mask that does not fit the layout does.
     """
     source = _validate_matrices(matrices)
     shape = source[0].shape
-    isolated_error = _isolated_repairability_error(known_bad_cells, shape, policy)
-    if isolated_error is not None:
-        return _invalid(source, isolated_error)
+    if any(
+        not 0 <= row < shape[0] or not 0 <= column < shape[1]
+        for row, column in known_bad_cells
+    ):
+        return _invalid(source, "BAD_CELL_OUTSIDE_DECLARED_LAYOUT")
     exclusion_error = _exclusion_layout_error(known_excluded_cells, shape)
     if exclusion_error is not None:
         return _invalid(source, exclusion_error)
@@ -143,12 +135,6 @@ def repair_sensor_defects(
         _line_candidates(frame.values, axis=1, policy=policy)
         for frame in static_frames
     )
-    if any(
-        len(rows) + len(columns) > policy.maximum_detected_lines_per_frame
-        for rows, columns in zip(rows_per_frame, columns_per_frame, strict=True)
-    ):
-        return _invalid(source, "TOO_MANY_SENSOR_DEFECT_LINES_IN_FRAME")
-
     repaired_frames = tuple(
         _repair_detected_lines(
             frame,
@@ -160,12 +146,6 @@ def repair_sensor_defects(
             static_frames, rows_per_frame, columns_per_frame, strict=True
         )
     )
-    if any(
-        np.count_nonzero(frame.repair_mask) / frame.repair_mask.size
-        > policy.maximum_repaired_fraction_per_frame
-        for frame in repaired_frames
-    ):
-        return _invalid(source, "EXCESSIVE_SENSOR_REPAIR_COVERAGE")
     counts = Counter(
         str(method)
         for frame in repaired_frames
@@ -197,33 +177,35 @@ def _validate_matrices(
     return copied
 
 
-def _isolated_repairability_error(
-    bad: frozenset[tuple[int, int]],
-    shape: tuple[int, int],
-    policy: SensorDefectRepairPolicy,
-) -> str | None:
-    if len(bad) > policy.maximum_isolated_bad_cells:
-        return "TOO_MANY_PERSISTENT_BAD_CELLS"
-    radius = policy.median_window // 2
-    for row, column in bad:
-        if not 0 <= row < shape[0] or not 0 <= column < shape[1]:
-            return "BAD_CELL_OUTSIDE_DECLARED_LAYOUT"
-        if (
-            row < radius
-            or row >= shape[0] - radius
-            or column < radius
-            or column >= shape[1] - radius
-        ):
-            return "BAD_CELL_CANNOT_BE_REPAIRED_AT_BOARD_EDGE"
-    for row, column in bad:
-        if any(
-            (neighbour_row, neighbour_column) in bad
-            for neighbour_row in range(row - 1, row + 2)
-            for neighbour_column in range(column - 1, column + 2)
-            if (neighbour_row, neighbour_column) != (row, column)
-        ):
-            return "ADJACENT_BAD_CELL_CLUSTER"
-    return None
+def fill_from_nearest_donors(
+    values: NDArray[np.float64],
+    *,
+    targets: NDArray[np.bool_],
+    donors: NDArray[np.bool_],
+    radius: int = 1,
+) -> tuple[NDArray[np.float64], NDArray[np.bool_]]:
+    """Replace each target with the median of the closest square of donors.
+
+    The square starts at ``radius`` and grows until it holds a donor.  Donors
+    are read from the input, never from already filled targets.  Targets that
+    cannot be filled keep their value and are absent from the returned mask.
+    """
+    result = values.copy()
+    filled = np.zeros(values.shape, dtype=bool)
+    if not np.any(donors):
+        return result, filled
+    for row, column in np.argwhere(targets):
+        for distance in range(radius, max(values.shape)):
+            window = (
+                slice(max(row - distance, 0), row + distance + 1),
+                slice(max(column - distance, 0), column + distance + 1),
+            )
+            neighbours = values[window][donors[window]]
+            if neighbours.size:
+                result[row, column] = float(np.median(neighbours))
+                filled[row, column] = True
+                break
+    return result, filled
 
 
 def _exclusion_layout_error(
@@ -260,17 +242,23 @@ def _exclude_and_repair_known_cells(
     repaired_values = result.values.copy()
     repair_mask = result.repair_mask.copy()
     methods = result.methods.copy()
-    radius = policy.median_window // 2
     for row, column in known_excluded_cells:
         repaired_values[row, column] = 0.0
         repair_mask[row, column] = True
         methods[row, column] = SensorRepairMethod.EXCLUDED_KNOWN_BAD_CELL
-    for row, column in known_bad_cells:
-        window = values[row - radius : row + radius + 1, column - radius : column + radius + 1]
-        neighbours = np.delete(window.reshape(-1), radius * policy.median_window + radius)
-        repaired_values[row, column] = float(np.median(neighbours))
-        repair_mask[row, column] = True
-        methods[row, column] = SensorRepairMethod.ISOLATED_SPATIAL_MEDIAN
+    if known_bad_cells:
+        targets = np.zeros(values.shape, dtype=bool)
+        for row, column in known_bad_cells:
+            targets[row, column] = True
+        filled_values, filled = fill_from_nearest_donors(
+            repaired_values,
+            targets=targets,
+            donors=~(targets | repair_mask),
+            radius=policy.median_window // 2,
+        )
+        repaired_values = filled_values
+        repair_mask |= filled
+        methods[filled] = SensorRepairMethod.ISOLATED_SPATIAL_MEDIAN
     repaired_values.setflags(write=False)
     repair_mask.setflags(write=False)
     methods.setflags(write=False)

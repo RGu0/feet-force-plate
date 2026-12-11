@@ -343,7 +343,7 @@ class ValidSessionStagerTests(unittest.TestCase):
         self.assertEqual(restored["session_id"], "derived")
         processing = restored["hardware_processing"]
         assert isinstance(processing, dict)
-        self.assertEqual(processing["bad_point_policy_version"], "quality-policy/do-p4864-mvp/3")
+        self.assertEqual(processing["bad_point_policy_version"], "quality-policy/do-p4864-mvp/4")
         first = restored["frames"][0]
         assert isinstance(first, dict)
         self.assertIsNotNone(first["estimated_force_n"])

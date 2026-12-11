@@ -13,6 +13,10 @@ from client.device.protocol import RawFrame
 from client.device.stage_windows import CapturedStageWindow, StageRecordingGate
 from client.hardware_standardization.do_p4864 import DoP4864StandardizationAdapter
 from client.hardware_standardization.models import BaselineReference
+from client.hardware_standardization.quality import (
+    HardwareDataValidity,
+    HardwareQualityEvaluation,
+)
 from client.hardware_standardization.dynamic_defect_mask import (
     DynamicDefectEntry,
     DynamicDefectMask,
@@ -224,6 +228,16 @@ def test_formal_live_capture_keeps_subject_and_session_identities_distinct(
             monkeypatch.setattr(
                 state.quality_gate, "evaluate", Mock(side_effect=RuntimeError("fixture error"))
             )
+        else:
+            # Saturation no longer invalidates (R7); inject a conversion failure
+            # to keep covering retention of an invalid capture.
+            monkeypatch.setattr(
+                state.quality_gate, "evaluate", Mock(return_value=HardwareQualityEvaluation(
+                    HardwareDataValidity.INVALID,
+                    ("FORCE_CONVERSION_OR_SATURATION_FAILED",),
+                    failure_diagnostic={"condition": "FIXTURE_CONVERSION_FAILURE"},
+                ))
+            )
         outcome = capture._finalize_session(session_id, state)
         if processing_raises:
             assert outcome.ui_failure.code.value == "HARDWARE_PROCESSING_FAILED"
@@ -267,13 +281,7 @@ def test_formal_live_capture_keeps_subject_and_session_identities_distinct(
         )
         failure = diagnostic["failure"]
         assert isinstance(failure, dict)
-        assert failure == {
-            "condition": "SATURATION_REPAIR_NO_HEALTHY_NEIGHBOURS",
-            "frame_source_index": 7,
-            "sensor_row": 4,
-            "sensor_column": 3,
-            "raw_count": 255,
-        }
+        assert failure == {"condition": "FIXTURE_CONVERSION_FAILURE"}
         assert int(frames[0].values[4, 3]) == 255
         handoff = physical_store.lease_sync_handoff(now_ns=1_786_406_400_000_000_000)
         assert handoff.session_id == session_id

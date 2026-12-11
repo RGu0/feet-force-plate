@@ -174,9 +174,7 @@ def test_local_quality_repairs_saturation_only_in_derived_values() -> None:
     frame.values.setflags(write=True)
     frame.values[40, 10] = 255
     frame.values.setflags(write=False)
-    gate = DoP4864HardwareQualityGate(
-        baseline_reference=_Baseline().reference, repair_saturated_samples=True
-    )
+    gate = DoP4864HardwareQualityGate(baseline_reference=_Baseline().reference)
 
     result = gate.evaluate(session_id="saturation-test", frames=(frame,))
 

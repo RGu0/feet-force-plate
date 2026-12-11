@@ -563,7 +563,6 @@ class LivePhysicalCapture:
                 baseline_reference=reference,
                 dynamic_defect_mask=dynamic_defect_mask,
                 dynamic_defect_policy=self._dynamic_defect_policy,
-                repair_saturated_samples=self._integration_raw_archive,
             )
             versions = {
                 "institution_live": "institution-live-ui/1",

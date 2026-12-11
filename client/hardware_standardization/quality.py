@@ -9,7 +9,11 @@ import numpy as np
 
 from client.device.protocol import RawFrame
 
-from .defect_repair import SensorDefectRepairPolicy, repair_sensor_defects
+from .defect_repair import (
+    SensorDefectRepairPolicy,
+    fill_from_nearest_donors,
+    repair_sensor_defects,
+)
 from .dynamic_defect_mask import (
     DeviceHealthStatus,
     DynamicDefectMask,
@@ -28,8 +32,7 @@ class HardwareDataValidity(StrEnum):
 class BadPointPolicy:
     """DO-P4864 binding of the generic pre-interpolation repair policy."""
 
-    version: str = "quality-policy/do-p4864-mvp/3"
-    maximum_bad_cells: int = 2
+    version: str = "quality-policy/do-p4864-mvp/4"
     maximum_baseline_mad_count: float = 1.0
     known_bad_source_indices: frozenset[int] = frozenset()
     median_window: int = 3
@@ -37,12 +40,8 @@ class BadPointPolicy:
     line_missing_ratio: float = 0.85
     line_support_relative_threshold: float = 0.08
     line_minimum_persistent_frames: int = 3
-    maximum_detected_lines_per_frame: int = 1
-    maximum_repaired_fraction_per_frame: float = 0.03
 
     def __post_init__(self) -> None:
-        if self.maximum_bad_cells < 0:
-            raise ValueError("maximum_bad_cells must not be negative")
         if self.maximum_baseline_mad_count < 0:
             raise ValueError("maximum_baseline_mad_count must not be negative")
         if any(not 0 <= value < 48 * 64 for value in self.known_bad_source_indices):
@@ -52,13 +51,10 @@ class BadPointPolicy:
         return SensorDefectRepairPolicy(
             version=self.version,
             median_window=self.median_window,
-            maximum_isolated_bad_cells=self.maximum_bad_cells,
             line_minimum_supported_cells=self.line_minimum_supported_cells,
             line_missing_ratio=self.line_missing_ratio,
             line_support_relative_threshold=self.line_support_relative_threshold,
             line_minimum_persistent_frames=self.line_minimum_persistent_frames,
-            maximum_detected_lines_per_frame=self.maximum_detected_lines_per_frame,
-            maximum_repaired_fraction_per_frame=self.maximum_repaired_fraction_per_frame,
         )
 
 
@@ -79,7 +75,7 @@ class HardwareQualityEvaluation:
 
 
 class DoP4864HardwareQualityGate:
-    """Accept only repairable captures and emit board-local estimated-force observations.
+    """Repair captures and emit board-local estimated-force observations.
 
     The raw immutable frames remain untouched.  The separate processing matrix is
     repaired before zero correction and V1 force conversion by the layout-neutral
@@ -95,7 +91,6 @@ class DoP4864HardwareQualityGate:
         adapter: DoP4864StandardizationAdapter | None = None,
         dynamic_defect_mask: DynamicDefectMask | None = None,
         dynamic_defect_policy: DynamicDefectPolicy = DynamicDefectPolicy(),
-        repair_saturated_samples: bool = False,
     ) -> None:
         self._adapter = adapter or DoP4864StandardizationAdapter.observed_compact_8bit()
         if baseline_reference.layout_digest != self._adapter.layout.digest:
@@ -106,7 +101,6 @@ class DoP4864HardwareQualityGate:
         self._policy = policy
         self._dynamic_defect_mask = dynamic_defect_mask
         self._dynamic_defect_policy = dynamic_defect_policy
-        self._repair_saturated_samples = repair_saturated_samples
         if dynamic_defect_mask is not None and dynamic_defect_mask.shape != (48, 64):
             raise ValueError("dynamic defect mask must use the DO-P4864 48x64 shape")
 
@@ -143,35 +137,7 @@ class DoP4864HardwareQualityGate:
         processing = (
             tuple(frame.values for frame in repair.frames) if repair.any_repairs else None
         )
-        if self._repair_saturated_samples:
-            processing_matrices = []
-            for source, repaired in zip(frames, repair.frames, strict=True):
-                matrix = repaired.values if np.any(repaired.repair_mask) else None
-                saturated = source.values == 255
-                if np.any(saturated):
-                    donors = ~(saturated | repaired.repair_mask)
-                    for row, column in known_bad_cells:
-                        donors[row, column] = False
-                    matrix = np.array(repaired.values, dtype=np.float64, copy=True)
-                    for row, column in np.argwhere(saturated):
-                        rows = slice(max(row - 1, 0), row + 2)
-                        columns = slice(max(column - 1, 0), column + 2)
-                        neighbours = source.values[rows, columns][donors[rows, columns]]
-                        if not neighbours.size:
-                            return HardwareQualityEvaluation(
-                                HardwareDataValidity.INVALID,
-                                ("FORCE_CONVERSION_OR_SATURATION_FAILED",),
-                                failure_diagnostic={
-                                    "condition": "SATURATION_REPAIR_NO_HEALTHY_NEIGHBOURS",
-                                    "frame_source_index": source.source_index,
-                                    "sensor_row": int(row),
-                                    "sensor_column": int(column),
-                                    "raw_count": 255,
-                                },
-                            )
-                        matrix[row, column] = np.median(neighbours)
-                processing_matrices.append(matrix)
-            processing = tuple(processing_matrices)
+        processing = self._processing_matrices(frames, repair, known_bad_cells, processing)
         outcome = self._adapter.standardize(
             session_id,
             frames,
@@ -231,10 +197,7 @@ class DoP4864HardwareQualityGate:
                 "baseline_rules_version": self._baseline_reference.rules_version,
                 "baseline_threshold_version": self._baseline_reference.threshold_version,
                 "bad_point_policy_version": self._policy.version,
-                "saturation_repair": (
-                    "do-p4864-saturation-spatial-median/1"
-                    if self._repair_saturated_samples else None
-                ),
+                "saturation_repair": "do-p4864-saturation-spatial-median/2",
                 "sensor_defect_repair": {
                     "policy_version": self._policy.version,
                     "median_window": self._policy.median_window,
@@ -258,6 +221,36 @@ class DoP4864HardwareQualityGate:
                 "repaired_source_indices": list(self._repaired_source_indices(repair)),
             },
         )
+
+    def _processing_matrices(self, frames, repair, known_bad_cells, processing):
+        """Interpolate full-scale readings; the basic report never rejects them.
+
+        Saturation is judged when the online report is generated (RAY-1041 R7).
+        A full-scale cell with no healthy donor on the whole board keeps its
+        reading, converted one code below full scale because the force model is
+        unbounded at the reference voltage.
+        """
+
+        model = self._adapter.specification.force_model
+        full_scale = 255 if model is None else model.max_code
+        matrices: list[np.ndarray | None] = []
+        changed = processing is not None
+        for source, repaired in zip(frames, repair.frames, strict=True):
+            matrix = repaired.values if np.any(repaired.repair_mask) else None
+            saturated = (source.values >= full_scale) | (repaired.values > full_scale - 0.5)
+            if np.any(saturated):
+                donors = ~(saturated | repaired.repair_mask)
+                for row, column in known_bad_cells:
+                    donors[row, column] = False
+                filled, _ = fill_from_nearest_donors(
+                    np.array(repaired.values, dtype=np.float64),
+                    targets=saturated,
+                    donors=donors,
+                )
+                matrix = np.minimum(filled, full_scale - 1)
+                changed = True
+            matrices.append(matrix)
+        return tuple(matrices) if changed else None
 
     def frozen_configuration_versions(self) -> dict[str, str]:
         """Expose the complete V1 quality/physical conversion selection for storage."""

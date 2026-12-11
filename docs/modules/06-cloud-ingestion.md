@@ -80,6 +80,9 @@ RAY-1041 / RAY-1042 的 integration 待判定足压路径将原始帧回执和�
 帧持续保存，报告保持不可用。同一会话已入库、人工判定有效且数据端插值
 和后续处理成功后才可生成报告。稳定的普通采集沿用现有入库路径。
 
+自 RAY-1041 R7 起，终端基础报告不再做饱和或坏线拒绝；饱和检测属于线上报告生成环节，
+由云端项目实现，实现前线上不做该检查。
+
 持久化 integration 使用 `python -m cloud.api.integration_review_seed`。此入口需要
 支持 `0024_ffp_pending_review` 的 Foundation 版本和已经配置的接收方密钥句柄。设置
 `FFP_PENDING_REVIEW_ENVIRONMENT=integration`、允许联调的机构 ID 列表
