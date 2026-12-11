@@ -172,9 +172,11 @@ class ApplicationController:
             export()
         except Exception:
             _LOGGER.exception("PDF export failed")
-            self.window.show_form_error("PDF 导出失败，请换一个保存位置后重试")
+            self.window.show_export_result(
+                "PDF 导出失败，请换一个保存位置后重试", failed=True
+            )
             return False
-        self.window.show_form_notice(f"PDF 已保存到 {destination}")
+        self.window.show_export_result(f"PDF 已保存到 {destination}", failed=False)
         return True
 
     def dispatch(self, action: str) -> None:
@@ -197,9 +199,14 @@ class ApplicationController:
         if action == "EXPORT_PDF":
             destination = self._export_destination()
             if destination is not None:
+                exported = self._export_with_feedback(
+                    lambda: self._coordinator.export_current_report(destination),
+                    destination,
+                )
                 state = self._coordinator.state
                 if (
-                    self._participant is not None
+                    exported
+                    and self._participant is not None
                     and state.report_id is not None
                     and state.report_version is not None
                 ):
@@ -207,10 +214,6 @@ class ApplicationController:
                         report_id=state.report_id,
                         report_version=state.report_version,
                     )
-                self._export_with_feedback(
-                    lambda: self._coordinator.export_current_report(destination),
-                    destination,
-                )
             return
         if action == "PRINT_REPORT":
             self._coordinator.print_current_report()

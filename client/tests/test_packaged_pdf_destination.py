@@ -36,6 +36,19 @@ def test_pdf_destination_always_ends_with_pdf(monkeypatch, selected, expected) -
     assert name_filter == "PDF 文件 (*.pdf)"
 
 
+def test_appended_extension_never_overwrites_an_existing_file(
+    monkeypatch, tmp_path
+) -> None:
+    (tmp_path / "report.pdf").write_bytes(b"keep")
+    monkeypatch.setattr(
+        packaged_entry.QFileDialog,
+        "getSaveFileName",
+        lambda *args: (str(tmp_path / "report"), ""),
+    )
+
+    assert packaged_entry._choose_pdf_destination() == tmp_path / "report (2).pdf"
+
+
 def test_authenticated_workbench_is_wired_to_the_pdf_dialog() -> None:
     source = inspect.getsource(packaged_entry.compose_authenticated_session)
 

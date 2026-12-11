@@ -320,6 +320,48 @@ def test_historic_selection_pins_export_to_that_report_version(qtbot, tmp_path: 
     assert delivery.exports == [(historic, tmp_path / "historic.pdf")]
 
 
+def test_connected_export_shows_result_and_clears_it_on_page_change(
+    qtbot, tmp_path: Path
+) -> None:
+    current = _report()
+    delivery = _Delivery()
+    reports = ui_integration.LocalReportWorkflowAdapter(
+        processor=_Processor(current), delivery=delivery, spooler=object()
+    )
+    reports.analyze(current.session_id)
+    chosen: list[Path | None] = [tmp_path / "a.pdf"]
+    controller = ui_integration.ReportConnectedController(
+        _ReportCoordinator(),
+        report_documents=reports,
+        export_destination=lambda: chosen[0],
+    )
+    qtbot.addWidget(controller.window)
+    window = controller.window
+    window.show()
+    controller.dispatch(f"OPEN_REPORT:{current.report_id}:{current.version}")
+
+    controller.dispatch("EXPORT_PDF")
+    assert window._notice_banner.isVisible()
+    assert "a.pdf" in window.notice_text
+
+    def fail(*_args) -> None:
+        raise PermissionError("locked")
+
+    delivery.export_pdf = fail
+    controller.dispatch("EXPORT_PDF")
+    assert "PDF 导出失败" in window.error_text
+    assert window._error_banner.isVisible()
+    assert not window._notice_banner.isVisible()
+
+    window.show_page(PageId.RECORDS)
+    assert not window._error_banner.isVisible()
+
+    chosen[0] = None
+    controller.dispatch("EXPORT_PDF")
+    assert not window._error_banner.isVisible()
+    assert not window._notice_banner.isVisible()
+
+
 class _Preflight:
     def run_preflight(self) -> PreflightSummary:
         return PreflightSummary((PreflightCheck("generic", True),))

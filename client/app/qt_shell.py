@@ -496,6 +496,7 @@ class ScreeningWindow(QMainWindow):
         self._error_banner = self._banner("errorBanner")
         self._notice_banner.hide()
         self._error_banner.hide()
+        self._export_banner: QLabel | None = None
         self._navigation = QWidget()
         self._navigation.setObjectName("appNavigation")
         self._topbar = self._build_app_header()
@@ -590,6 +591,7 @@ class ScreeningWindow(QMainWindow):
             self._session_lock_overlay.setGeometry(self.centralWidget().rect())
 
     def show_page(self, page_id: PageId) -> None:
+        self._clear_export_result()
         self._stack.setCurrentWidget(self._pages[page_id])
         self._topbar.setVisible(page_id in _TOPBAR_PAGES)
         self._set_active_navigation(page_id)
@@ -685,10 +687,23 @@ class ScreeningWindow(QMainWindow):
         self._error_banner.setText(message)
         self._error_banner.show()
 
-    def show_form_notice(self, message: str) -> None:
-        self._error_banner.hide()
-        self._notice_banner.setText(message)
-        self._notice_banner.show()
+    def show_export_result(self, message: str, *, failed: bool) -> None:
+        """Show how an export ended; it disappears when the page changes."""
+
+        shown, hidden = (
+            (self._error_banner, self._notice_banner)
+            if failed
+            else (self._notice_banner, self._error_banner)
+        )
+        hidden.hide()
+        shown.setText(message)
+        shown.show()
+        self._export_banner = shown
+
+    def _clear_export_result(self) -> None:
+        if self._export_banner is not None:
+            self._export_banner.hide()
+            self._export_banner = None
 
     def _show_subject_resolution(
         self,

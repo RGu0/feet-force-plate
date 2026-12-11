@@ -794,9 +794,16 @@ def _choose_pdf_destination() -> Path | None:
     if not selected:
         return None
     destination = Path(selected)
-    if destination.suffix.lower() != ".pdf":
-        destination = destination.with_name(f"{destination.name}.pdf")
-    return destination
+    if destination.suffix.lower() == ".pdf":
+        return destination
+    # The dialog confirmed overwriting only the name it showed, so a name we
+    # extend ourselves must never replace an existing file.
+    candidate = destination.with_name(f"{destination.name}.pdf")
+    number = 1
+    while candidate.exists():
+        number += 1
+        candidate = destination.with_name(f"{destination.name} ({number}).pdf")
+    return candidate
 
 
 def _platform_family() -> PlatformFamily:
