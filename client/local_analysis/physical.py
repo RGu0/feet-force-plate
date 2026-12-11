@@ -215,14 +215,15 @@ def _relative_release_failure(
             ],
             dtype=np.float64,
         )
-        deltas = np.diff(timestamps)
-        nominal_interval = float(np.median(deltas)) if deltas.size else 0.0
-        sample_rate = 1.0 / nominal_interval if nominal_interval > 0 else 0.0
-        if sample_rate < _MINIMUM_RELATIVE_SAMPLE_RATE_HZ:
-            return "SAMPLE_RATE_TOO_LOW"
         observed_duration = (
             float(timestamps[-1] - timestamps[0]) if timestamps.size > 1 else 0.0
         )
+        # Delivered frames over elapsed time, so long gaps count against the floor.
+        sample_rate = (
+            (timestamps.size - 1) / observed_duration if observed_duration > 0 else 0.0
+        )
+        if sample_rate < _MINIMUM_RELATIVE_SAMPLE_RATE_HZ:
+            return "SAMPLE_RATE_TOO_LOW"
         if observed_duration < _MINIMUM_RELATIVE_DURATION_S:
             return "DURATION_TOO_SHORT"
     return None

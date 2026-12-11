@@ -420,6 +420,31 @@ def test_relative_basic_projection_fails_closed_when_stage_duration_is_short() -
     assert result.withheld_reason_map["left_load_percent"] == "DURATION_TOO_SHORT"
 
 
+def test_relative_basic_projection_counts_long_gaps_against_the_sample_rate() -> None:
+    source = _physical_session()
+    bursts = PhysicalPressureSession(
+        session_id=source.session_id,
+        points=source.points,
+        # Fast inside each burst, but only a few frames every five seconds.
+        frames=tuple(
+            frame for frame in source.frames if frame.timestamp_s % 5.0 < 0.25
+        )
+        + (() if source.frames[-1].timestamp_s % 5.0 < 0.25 else source.frames[-1:]),
+    )
+
+    result = analyze_physical_session(
+        bursts,
+        _protocol(),
+        FeatureParameters(
+            version="physical-features/ray-1041-burst-test",
+            despike_window_samples=1,
+            lowpass_cutoff_hz=0.0,
+        ),
+    )
+
+    assert result.withheld_reason_map["left_load_percent"] == "SAMPLE_RATE_TOO_LOW"
+
+
 def test_relative_basic_projection_accepts_a_two_second_transport_gap() -> None:
     source = _physical_session()
     gapped_session = PhysicalPressureSession(
