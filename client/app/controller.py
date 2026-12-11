@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import logging
+
 from collections.abc import Callable
 from pathlib import Path
 import time
@@ -36,6 +38,8 @@ from .live_display import LiveDisplayProjection
 from .qt_shell import ScreeningWindow
 from .ui_models import UiReadModelPort
 
+
+_LOGGER = logging.getLogger(__name__)
 
 class _CoordinatorPort(Protocol):
     @property
@@ -159,6 +163,20 @@ class ApplicationController:
         self._subject_recovery = service
         self.window.set_subject_recovery_available(True)
 
+    def _export_with_feedback(
+        self, export: Callable[[], None], destination: Path
+    ) -> bool:
+        """Run one PDF export and always tell the operator how it ended."""
+
+        try:
+            export()
+        except Exception:
+            _LOGGER.exception("PDF export failed")
+            self.window.show_form_error("PDF 导出失败，请换一个保存位置后重试")
+            return False
+        self.window.show_form_notice(f"PDF 已保存到 {destination}")
+        return True
+
     def dispatch(self, action: str) -> None:
         if action == "RETURN_TO_WORKBENCH":
             self._return_to_workbench()
@@ -189,7 +207,10 @@ class ApplicationController:
                         report_id=state.report_id,
                         report_version=state.report_version,
                     )
-                self._coordinator.export_current_report(destination)
+                self._export_with_feedback(
+                    lambda: self._coordinator.export_current_report(destination),
+                    destination,
+                )
             return
         if action == "PRINT_REPORT":
             self._coordinator.print_current_report()

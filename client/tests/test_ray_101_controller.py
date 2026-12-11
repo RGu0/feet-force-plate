@@ -391,3 +391,23 @@ def test_device_support_actions_do_not_raise_when_adapter_is_not_configured(qtbo
     controller.dispatch("EXPORT_DIAGNOSTIC")
 
     assert "设备支持" in controller.window.error_text
+
+
+def test_pdf_export_reports_success_and_failure_to_the_operator(qtbot, tmp_path) -> None:
+    coordinator = _Coordinator()
+    destination = tmp_path / "report.pdf"
+    controller = ApplicationController(coordinator, export_destination=lambda: destination)
+    qtbot.addWidget(controller.window)
+    coordinator._state = WorkflowState(step=ScreeningStep.BASIC_REPORT)
+    controller.refresh()
+    controller.dispatch("VIEW_BASIC_REPORT")
+
+    controller.dispatch("EXPORT_PDF")
+    assert str(destination) in controller.window.notice_text
+
+    def fail(_destination) -> None:
+        raise PermissionError("read only")
+
+    coordinator.export_current_report = fail
+    controller.dispatch("EXPORT_PDF")
+    assert "PDF 导出失败" in controller.window.error_text

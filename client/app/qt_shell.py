@@ -685,6 +685,11 @@ class ScreeningWindow(QMainWindow):
         self._error_banner.setText(message)
         self._error_banner.show()
 
+    def show_form_notice(self, message: str) -> None:
+        self._error_banner.hide()
+        self._notice_banner.setText(message)
+        self._notice_banner.show()
+
     def _show_subject_resolution(
         self,
         *,
