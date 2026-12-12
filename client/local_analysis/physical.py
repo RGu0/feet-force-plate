@@ -96,6 +96,7 @@ def analyze_committed_physical_session(
     key_provider: KeyProvider,
     protocol_context: StaticBalanceProtocolContext,
     parameters: FeatureParameters,
+    delivered_frame_counts: tuple[int, ...] | None = None,
 ) -> LocalAnalysisResult:
     """Read one CLOSED/VALID encrypted session and analyze it entirely locally."""
 
@@ -105,13 +106,19 @@ def analyze_committed_physical_session(
         store=store,
         key_provider=key_provider,
     )
-    return analyze_physical_session(session, protocol_context, parameters)
+    return analyze_physical_session(
+        session,
+        protocol_context,
+        parameters,
+        delivered_frame_counts=delivered_frame_counts,
+    )
 
 
 def analyze_physical_session(
     session: PhysicalPressureSession,
     protocol_context: StaticBalanceProtocolContext,
     parameters: FeatureParameters,
+    delivered_frame_counts: tuple[int, ...] | None = None,
 ) -> LocalAnalysisResult:
     """Generate a versioned local supporting result without any network call."""
 
@@ -152,7 +159,7 @@ def analyze_physical_session(
             feature_set.parameters_sha256,
         )
     )
-    release_failure = _relative_release_failure(session, protocol_context)
+    release_failure = _relative_release_failure(session, protocol_context, delivered_frame_counts)
     if release_failure is None:
         stage_projections = _relative_stage_projections(
             session,
@@ -203,6 +210,7 @@ def analyze_physical_session(
 def _relative_release_failure(
     session: PhysicalPressureSession,
     protocol_context: StaticBalanceProtocolContext,
+    delivered_frame_counts: tuple[int, ...] | None = None,
 ) -> str | None:
     for stage_index, stage in enumerate(protocol_context.stages):
         last_stage = stage_index == len(protocol_context.stages) - 1
@@ -219,8 +227,14 @@ def _relative_release_failure(
             float(timestamps[-1] - timestamps[0]) if timestamps.size > 1 else 0.0
         )
         # Delivered frames over elapsed time, so long gaps count against the floor.
+        # Frames reconstructed after integrity events were never delivered.
+        delivered = (
+            timestamps.size
+            if delivered_frame_counts is None
+            else min(delivered_frame_counts[stage_index], timestamps.size)
+        )
         sample_rate = (
-            (timestamps.size - 1) / observed_duration if observed_duration > 0 else 0.0
+            (delivered - 1) / observed_duration if observed_duration > 0 else 0.0
         )
         if sample_rate < _MINIMUM_RELATIVE_SAMPLE_RATE_HZ:
             return "SAMPLE_RATE_TOO_LOW"

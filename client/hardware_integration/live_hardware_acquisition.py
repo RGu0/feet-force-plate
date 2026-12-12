@@ -14,8 +14,8 @@ from client.workflow.protocol import default_standard_protocol
 class QtLiveHardwareAcquisition(QObject):
     """Open manual recording windows and marshal worker events to the Qt thread."""
 
-    capture_finished = Signal(object)
-    capture_failed = Signal(str)
+    capture_finished = Signal(object, object)
+    capture_failed = Signal(object, str)
     capture_abandoned = Signal(str)
 
     def __init__(
@@ -158,8 +158,10 @@ class QtLiveHardwareAcquisition(QObject):
         return not worker.is_alive()
 
     def _capture(self, session_id: str) -> None:
+        # A reset replaces the gate, which identifies the session this worker serves.
+        gate = self._gate
         try:
-            result = self._capture_session(session_id, self._gate)
+            result = self._capture_session(session_id, gate)
         except Exception as exc:
             with self._thread_lock:
                 self._thread = None
@@ -170,7 +172,7 @@ class QtLiveHardwareAcquisition(QObject):
                 return
             if stop_requested:
                 return
-            self.capture_failed.emit(f"{type(exc).__name__}: {exc}")
+            self.capture_failed.emit(gate, f"{type(exc).__name__}: {exc}")
             return
         with self._thread_lock:
             self._thread = None
@@ -181,7 +183,7 @@ class QtLiveHardwareAcquisition(QObject):
             return
         if stop_requested:
             return
-        self.capture_finished.emit(result)
+        self.capture_finished.emit(gate, result)
 
     def _tick(self) -> None:
         snapshot = self._gate.snapshot()
@@ -201,11 +203,15 @@ class QtLiveHardwareAcquisition(QObject):
             return
         self._deliver_durable_stage_completion(snapshot)
 
-    def _deliver_complete(self, result: object) -> None:
+    def _deliver_complete(self, gate: object, result: object) -> None:
+        if gate is not self._gate:
+            return
         self._capture_result = result
         self._maybe_deliver_complete()
 
-    def _deliver_failure(self, message: str) -> None:
+    def _deliver_failure(self, gate: object, message: str) -> None:
+        if gate is not self._gate:
+            return
         self._timer.stop()
         self._capture_result = None
         snapshot = self._gate.snapshot()

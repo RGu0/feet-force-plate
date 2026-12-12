@@ -1288,7 +1288,7 @@ class StateStore:
         with self._lock:
             rows = self._connection.execute(
                 """SELECT session_id, operation_id FROM sync_handoffs
-                WHERE upload_envelope IS NOT NULL
+                WHERE upload_envelope IS NOT NULL AND operation_id IS NOT NULL
                 ORDER BY created_at_ns, session_id"""
             ).fetchall()
             candidates: list[str] = []

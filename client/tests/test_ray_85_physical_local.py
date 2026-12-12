@@ -445,6 +445,22 @@ def test_relative_basic_projection_counts_long_gaps_against_the_sample_rate() ->
     assert result.withheld_reason_map["left_load_percent"] == "SAMPLE_RATE_TOO_LOW"
 
 
+def test_sample_rate_floor_ignores_reconstructed_frames() -> None:
+    result = analyze_physical_session(
+        _physical_session(),
+        _protocol(),
+        FeatureParameters(
+            version="physical-features/ray-1041-delivered-test",
+            despike_window_samples=1,
+            lowpass_cutoff_hz=0.0,
+        ),
+        # Far fewer frames were delivered than the processed series holds.
+        delivered_frame_counts=(100, 100, 100, 100),
+    )
+
+    assert result.withheld_reason_map["left_load_percent"] == "SAMPLE_RATE_TOO_LOW"
+
+
 def test_relative_basic_projection_accepts_a_two_second_transport_gap() -> None:
     source = _physical_session()
     gapped_session = PhysicalPressureSession(

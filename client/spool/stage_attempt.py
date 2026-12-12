@@ -225,7 +225,7 @@ class StageAttemptSpool:
             self._staging_directory / INTERRUPTED_ATTEMPT_RECORD,
             SensitiveBlobCodec(self._key_provider).encrypt(
                 json.dumps(record).encode("utf-8"),
-                context=f"interrupted-attempt:{self._attempt_id}",
+                context=f"interrupted-attempt:{self._staging_directory.name}",
             ),
         )
         archive = interrupted_attempt_archive(self._root)

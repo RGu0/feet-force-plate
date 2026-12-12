@@ -165,7 +165,15 @@ class ValidSessionStagerTests(unittest.TestCase):
         self.assertEqual(committed.total_frames, 1)
         self.assertEqual(self.store.sync_handoff_state("valid"), "READY_FOR_NETWORK")
 
-    def test_interrupted_staging_is_deleted_on_startup_recovery(self) -> None:
+    def test_unanswered_capture_is_not_a_subject_recovery_candidate(self) -> None:
+        stager = self._stager("unanswered")
+        stager.append(_frame(10))
+        stager.commit_awaiting_local_decision(ended_at_ns=1_100_000_000)
+        self.store._connection.execute("UPDATE sync_handoffs SET upload_envelope='x'")
+
+        self.assertEqual(self.store.subject_recovery_candidates(), ())
+
+    def test_interrupted_staging_is_parked_on_startup_recovery(self) -> None:
         stager = self._stager("interrupted")
         for index in range(101):
             stager.append(_frame(index))
@@ -174,6 +182,8 @@ class ValidSessionStagerTests(unittest.TestCase):
 
         self.assertEqual(removed, 1)
         self.assertFalse((self.root / "data" / ".staging" / "interrupted").exists())
+        parked = self.root / "data-interrupted" / "interrupted"
+        self.assertTrue(list(parked.glob("*.ffps")))
         with self.assertRaises(KeyError):
             self.store.session_status("interrupted")
 

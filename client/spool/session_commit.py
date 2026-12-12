@@ -35,7 +35,7 @@ from .segments import (
     read_segment,
     write_session_manifest,
 )
-from .stage_attempt import SealedStageAttempt
+from .stage_attempt import SealedStageAttempt, interrupted_attempt_archive
 from .state_store import (
     KeyProvider,
     SensitiveBlobCodec,
@@ -620,7 +620,14 @@ class ValidSessionStager:
                 if (directory / _FAILURE_RECORD).is_file():
                     _promote_failed_capture(Path(root), directory)
                     continue
-                shutil.rmtree(directory)
+                if any(directory.rglob("*.ffps")):
+                    # Captured frames are never deleted; park them locally.
+                    archive = interrupted_attempt_archive(root)
+                    archive.mkdir(exist_ok=True)
+                    os.rename(directory, archive / directory.name)
+                    fsync_directory(archive)
+                else:
+                    shutil.rmtree(directory)
                 count += 1
         if count:
             fsync_directory(staging_root)

@@ -1211,6 +1211,9 @@ class LivePhysicalProcessor:
             store=self._physical_store,
             key_provider=self._key_provider,
             protocol_context=context,
+            delivered_frame_counts=tuple(
+                window.frame_count for window in captured_windows
+            ),
             parameters=FeatureParameters(version="physical-features/institution-live-ui/1"),
             report_id=f"basic-{uuid4().hex[:12]}",
             report_version=1,

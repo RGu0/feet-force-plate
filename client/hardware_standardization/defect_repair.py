@@ -16,6 +16,10 @@ import numpy as np
 from numpy.typing import NDArray
 
 
+# The device reports 8-bit counts; a full-scale reading is not a healthy donor.
+_FULL_SCALE_COUNT = 255
+
+
 class SensorRepairMethod(StrEnum):
     ISOLATED_SPATIAL_MEDIAN = "ISOLATED_SPATIAL_MEDIAN"
     HORIZONTAL_LINE_DIRECTIONAL_INTERPOLATION = (
@@ -253,7 +257,7 @@ def _exclude_and_repair_known_cells(
         filled_values, filled = fill_from_nearest_donors(
             repaired_values,
             targets=targets,
-            donors=~(targets | repair_mask),
+            donors=~(targets | repair_mask | (values >= _FULL_SCALE_COUNT)),
             radius=policy.median_window // 2,
         )
         repaired_values = filled_values
