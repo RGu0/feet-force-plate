@@ -620,12 +620,14 @@ class ValidSessionStager:
                 if (directory / _FAILURE_RECORD).is_file():
                     _promote_failed_capture(Path(root), directory)
                     continue
-                if any(directory.rglob("*.ffps")):
+                # A crash before the final rename leaves a full segment as .tmp.
+                if any(directory.rglob("*.ffps")) or any(directory.rglob("*.tmp")):
                     # Captured frames are never deleted; park them locally.
                     archive = interrupted_attempt_archive(root)
                     archive.mkdir(exist_ok=True)
                     os.rename(directory, archive / directory.name)
                     fsync_directory(archive)
+                    fsync_directory(archive.parent)
                 else:
                     shutil.rmtree(directory)
                 count += 1

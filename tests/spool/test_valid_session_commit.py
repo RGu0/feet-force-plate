@@ -187,6 +187,16 @@ class ValidSessionStagerTests(unittest.TestCase):
         with self.assertRaises(KeyError):
             self.store.session_status("interrupted")
 
+    def test_restart_keeps_a_segment_still_waiting_for_its_final_rename(self) -> None:
+        directory = self.root / "data" / ".staging" / "half-written"
+        directory.mkdir(parents=True)
+        (directory / "segment-000000-x.tmp").write_bytes(b"sealed")
+
+        ValidSessionStager.discard_interrupted_staging(self.root / "data")
+
+        parked = self.root / "data-interrupted" / "half-written"
+        self.assertEqual((parked / "segment-000000-x.tmp").read_bytes(), b"sealed")
+
     def test_recovery_finishes_registration_after_promotion_before_sqlite_commit(self) -> None:
         stager = self._stager("post-promotion-crash")
         stager.append(_frame(10))

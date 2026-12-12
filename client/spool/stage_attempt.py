@@ -234,5 +234,6 @@ class StageAttemptSpool:
         os.rename(self._staging_directory, target)
         fsync_directory(self._staging_directory.parent)
         fsync_directory(archive)
+        fsync_directory(archive.parent)
         self._staging_directory = target
         self._discarded = True
