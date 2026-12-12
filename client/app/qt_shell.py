@@ -1003,10 +1003,11 @@ class ScreeningWindow(QMainWindow):
         confirm.setEnabled(False)
         for box in boxes:
             box.toggled.connect(lambda _checked: confirm.setEnabled(all(item.isChecked() for item in boxes)))
-        decline.clicked.connect(lambda: (dialog.reject(), on_decline()))
         confirm.clicked.connect(
             lambda: (dialog.accept(), on_confirm(tuple(item.isChecked() for item in boxes)))
         )
+        decline.clicked.connect(dialog.reject)
+        dialog.rejected.connect(on_decline)
         actions.addWidget(decline)
         actions.addStretch(1)
         actions.addWidget(confirm)

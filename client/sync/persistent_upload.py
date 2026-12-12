@@ -440,9 +440,9 @@ class PersistentUploadQueue:
         if status is not None:
             self._require_status_session(status, envelope.session_id)
             if status.ingest_status is IngestStatus.INGESTED:
-                self._require_valid(status)
+                self._require_matching_quality(status, handoff.local_quality_outcome)
                 return self._confirm(handoff)
-            self._require_continuable(status)
+            self._require_continuable(status, handoff.local_quality_outcome)
 
         if recovery is None:
             subject = self._client.create_subject(
@@ -518,12 +518,12 @@ class PersistentUploadQueue:
             raise UploadRetryable("server status is not yet available")
         self._require_status_session(final_status, envelope.session_id)
         if final_status.ingest_status is not IngestStatus.INGESTED:
-            self._require_continuable(final_status)
+            self._require_continuable(final_status, handoff.local_quality_outcome)
             raise UploadRetryable(
                 "server has not completed manifest ingestion",
                 retry_after_seconds=final_status.retry_after_seconds,
             )
-        self._require_valid(final_status)
+        self._require_matching_quality(final_status, handoff.local_quality_outcome)
         return self._confirm(handoff)
 
     @staticmethod
@@ -539,7 +539,7 @@ class PersistentUploadQueue:
                 for index, item in sorted(local.items())
             ),
             ended_at=datetime.fromtimestamp(handoff.ended_at_ns / 1_000_000_000, UTC),
-            local_quality_outcome=ValidityStatus.VALID,
+            local_quality_outcome=handoff.local_quality_outcome,
         )
 
     def _confirm(self, handoff: SyncHandoff) -> UploadCycleOutcome:
@@ -549,9 +549,11 @@ class PersistentUploadQueue:
         return UploadCycleOutcome.CONFIRMED
 
     @staticmethod
-    def _require_valid(status: SessionStatusResponse) -> None:
-        if status.validity_status is not ValidityStatus.VALID:
-            raise UploadConflict("ingested session is not valid")
+    def _require_matching_quality(
+        status: SessionStatusResponse, expected: ValidityStatus,
+    ) -> None:
+        if status.validity_status is not expected:
+            raise UploadConflict("ingested session quality differs from local capture")
 
     @staticmethod
     def _require_status_session(
@@ -616,15 +618,17 @@ class PersistentUploadQueue:
             raise UploadConflict("server completion has an unexpected ingest status")
 
     @staticmethod
-    def _require_continuable(status: SessionStatusResponse) -> None:
+    def _require_continuable(
+        status: SessionStatusResponse, expected: ValidityStatus,
+    ) -> None:
         if status.ingest_status in {IngestStatus.CONFLICT, IngestStatus.QUARANTINED}:
             raise UploadConflict("server session is not continuable")
         if status.validity_status in {
             ValidityStatus.INVALID,
             ValidityStatus.INCOMPLETE,
             ValidityStatus.FAILED,
-        }:
-            raise UploadConflict("server validity conflicts with local valid session")
+        } and status.validity_status is not expected:
+            raise UploadConflict("server validity conflicts with local capture")
 
     def _transition_failure(
         self, handoff: SyncHandoff, exc: UploadError

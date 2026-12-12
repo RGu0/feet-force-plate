@@ -165,7 +165,15 @@ class ValidSessionStagerTests(unittest.TestCase):
         self.assertEqual(committed.total_frames, 1)
         self.assertEqual(self.store.sync_handoff_state("valid"), "READY_FOR_NETWORK")
 
-    def test_interrupted_staging_is_deleted_on_startup_recovery(self) -> None:
+    def test_unanswered_capture_is_not_a_subject_recovery_candidate(self) -> None:
+        stager = self._stager("unanswered")
+        stager.append(_frame(10))
+        stager.commit_awaiting_local_decision(ended_at_ns=1_100_000_000)
+        self.store._connection.execute("UPDATE sync_handoffs SET upload_envelope='x'")
+
+        self.assertEqual(self.store.subject_recovery_candidates(), ())
+
+    def test_interrupted_staging_is_parked_on_startup_recovery(self) -> None:
         stager = self._stager("interrupted")
         for index in range(101):
             stager.append(_frame(index))
@@ -174,8 +182,20 @@ class ValidSessionStagerTests(unittest.TestCase):
 
         self.assertEqual(removed, 1)
         self.assertFalse((self.root / "data" / ".staging" / "interrupted").exists())
+        parked = self.root / "data-interrupted" / "interrupted"
+        self.assertTrue(list(parked.glob("*.ffps")))
         with self.assertRaises(KeyError):
             self.store.session_status("interrupted")
+
+    def test_restart_keeps_a_segment_still_waiting_for_its_final_rename(self) -> None:
+        directory = self.root / "data" / ".staging" / "half-written"
+        directory.mkdir(parents=True)
+        (directory / "segment-000000-x.tmp").write_bytes(b"sealed")
+
+        ValidSessionStager.discard_interrupted_staging(self.root / "data")
+
+        parked = self.root / "data-interrupted" / "half-written"
+        self.assertEqual((parked / "segment-000000-x.tmp").read_bytes(), b"sealed")
 
     def test_recovery_finishes_registration_after_promotion_before_sqlite_commit(self) -> None:
         stager = self._stager("post-promotion-crash")
@@ -343,7 +363,7 @@ class ValidSessionStagerTests(unittest.TestCase):
         self.assertEqual(restored["session_id"], "derived")
         processing = restored["hardware_processing"]
         assert isinstance(processing, dict)
-        self.assertEqual(processing["bad_point_policy_version"], "quality-policy/do-p4864-mvp/3")
+        self.assertEqual(processing["bad_point_policy_version"], "quality-policy/do-p4864-mvp/4")
         first = restored["frames"][0]
         assert isinstance(first, dict)
         self.assertIsNotNone(first["estimated_force_n"])

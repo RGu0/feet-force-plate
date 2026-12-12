@@ -14,8 +14,9 @@ from client.workflow.protocol import default_standard_protocol
 class QtLiveHardwareAcquisition(QObject):
     """Open manual recording windows and marshal worker events to the Qt thread."""
 
-    capture_finished = Signal(object)
-    capture_failed = Signal(str)
+    capture_finished = Signal(object, object)
+    capture_failed = Signal(object, str)
+    capture_abandoned = Signal(str)
 
     def __init__(
         self,
@@ -55,6 +56,7 @@ class QtLiveHardwareAcquisition(QObject):
         self._timer.timeout.connect(self._tick)
         self.capture_finished.connect(self._deliver_complete)
         self.capture_failed.connect(self._deliver_failure)
+        self.capture_abandoned.connect(self._reset_session)
 
     def set_callbacks(
         self,
@@ -117,6 +119,30 @@ class QtLiveHardwareAcquisition(QObject):
                     self._stop_requested.set()
                     self._timer.stop()
 
+    def abandon(self, session_id: str) -> None:
+        if session_id != self._session_id:
+            return
+        with self._thread_lock:
+            self._gate.request_abandonment()
+            self._stop_requested.set()
+            self._timer.stop()
+            worker_running = self._thread is not None
+        if not worker_running:
+            self._reset_session(session_id)
+
+    def _reset_session(self, session_id: str) -> None:
+        if self._session_id != session_id:
+            return
+        self._gate = StageRecordingGate(expected_stage_ids=self._expected_stage_ids)
+        self._session_id = None
+        self._stage_id = None
+        self._stage_duration_seconds = 0
+        self._completed_stages = 0
+        self._stage_completion_delivered = False
+        self._last_elapsed = -1
+        self._ui_stages_completed = False
+        self._capture_result = None
+
     def wait_for_worker(self, *, timeout_seconds: float) -> bool:
         """Wait a bounded time for the current capture worker to exit."""
 
@@ -132,22 +158,32 @@ class QtLiveHardwareAcquisition(QObject):
         return not worker.is_alive()
 
     def _capture(self, session_id: str) -> None:
+        # A reset replaces the gate, which identifies the session this worker serves.
+        gate = self._gate
         try:
-            result = self._capture_session(session_id, self._gate)
+            result = self._capture_session(session_id, gate)
         except Exception as exc:
             with self._thread_lock:
                 self._thread = None
                 stop_requested = self._stop_requested.is_set()
+                abandoned = self._gate.snapshot().abandoned
+            if abandoned:
+                self.capture_abandoned.emit(session_id)
+                return
             if stop_requested:
                 return
-            self.capture_failed.emit(f"{type(exc).__name__}: {exc}")
+            self.capture_failed.emit(gate, f"{type(exc).__name__}: {exc}")
             return
         with self._thread_lock:
             self._thread = None
             stop_requested = self._stop_requested.is_set()
+            abandoned = self._gate.snapshot().abandoned
+        if abandoned:
+            self.capture_abandoned.emit(session_id)
+            return
         if stop_requested:
             return
-        self.capture_finished.emit(result)
+        self.capture_finished.emit(gate, result)
 
     def _tick(self) -> None:
         snapshot = self._gate.snapshot()
@@ -167,11 +203,15 @@ class QtLiveHardwareAcquisition(QObject):
             return
         self._deliver_durable_stage_completion(snapshot)
 
-    def _deliver_complete(self, result: object) -> None:
+    def _deliver_complete(self, gate: object, result: object) -> None:
+        if gate is not self._gate:
+            return
         self._capture_result = result
         self._maybe_deliver_complete()
 
-    def _deliver_failure(self, message: str) -> None:
+    def _deliver_failure(self, gate: object, message: str) -> None:
+        if gate is not self._gate:
+            return
         self._timer.stop()
         self._capture_result = None
         snapshot = self._gate.snapshot()
@@ -200,15 +240,7 @@ class QtLiveHardwareAcquisition(QObject):
         if result is None or not self._ui_stages_completed:
             return
         self._timer.stop()
-        # Both the worker and the durable stage callbacks have completed. Give
-        # the next session its own gate before handing control back to the UI.
-        self._gate = StageRecordingGate(expected_stage_ids=self._expected_stage_ids)
-        self._session_id = None
-        self._stage_id = None
-        self._stage_duration_seconds = 0
-        self._completed_stages = 0
-        self._stage_completion_delivered = False
-        self._last_elapsed = -1
-        self._ui_stages_completed = False
-        self._capture_result = None
+        # Both the worker and the durable stage callbacks have completed.
+        if self._session_id is not None:
+            self._reset_session(self._session_id)
         self._on_complete(result)

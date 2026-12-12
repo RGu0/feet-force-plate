@@ -420,7 +420,48 @@ def test_relative_basic_projection_fails_closed_when_stage_duration_is_short() -
     assert result.withheld_reason_map["left_load_percent"] == "DURATION_TOO_SHORT"
 
 
-def test_relative_basic_projection_fails_closed_on_large_timestamp_gap() -> None:
+def test_relative_basic_projection_counts_long_gaps_against_the_sample_rate() -> None:
+    source = _physical_session()
+    bursts = PhysicalPressureSession(
+        session_id=source.session_id,
+        points=source.points,
+        # Fast inside each burst, but only a few frames every five seconds.
+        frames=tuple(
+            frame for frame in source.frames if frame.timestamp_s % 5.0 < 0.25
+        )
+        + (() if source.frames[-1].timestamp_s % 5.0 < 0.25 else source.frames[-1:]),
+    )
+
+    result = analyze_physical_session(
+        bursts,
+        _protocol(),
+        FeatureParameters(
+            version="physical-features/ray-1041-burst-test",
+            despike_window_samples=1,
+            lowpass_cutoff_hz=0.0,
+        ),
+    )
+
+    assert result.withheld_reason_map["left_load_percent"] == "SAMPLE_RATE_TOO_LOW"
+
+
+def test_sample_rate_floor_ignores_reconstructed_frames() -> None:
+    result = analyze_physical_session(
+        _physical_session(),
+        _protocol(),
+        FeatureParameters(
+            version="physical-features/ray-1041-delivered-test",
+            despike_window_samples=1,
+            lowpass_cutoff_hz=0.0,
+        ),
+        # Far fewer frames were delivered than the processed series holds.
+        delivered_frame_counts=(100, 100, 100, 100),
+    )
+
+    assert result.withheld_reason_map["left_load_percent"] == "SAMPLE_RATE_TOO_LOW"
+
+
+def test_relative_basic_projection_accepts_a_two_second_transport_gap() -> None:
     source = _physical_session()
     gapped_session = PhysicalPressureSession(
         session_id=source.session_id,
@@ -442,10 +483,9 @@ def test_relative_basic_projection_fails_closed_on_large_timestamp_gap() -> None
         ),
     )
 
-    assert result.quality_status is LocalQualityStatus.DEGRADED
-    assert result.relative_heatmap is None
-    assert result.customer_metrics == ()
-    assert result.withheld_reason_map["left_load_percent"] == "GAP_TOO_LARGE"
+    assert result.quality_status is LocalQualityStatus.VALID
+    assert result.relative_heatmap is not None
+    assert "left_load_percent" not in result.withheld_reason_map
 
 
 def test_relative_basic_projection_does_not_treat_low_load_as_missing_hardware_data(
@@ -507,7 +547,7 @@ def test_relative_basic_projection_accepts_one_isolated_150ms_transport_gap() ->
     assert result.relative_heatmap is not None
 
 
-def test_relative_basic_projection_rejects_repeated_150ms_transport_gaps() -> None:
+def test_relative_basic_projection_accepts_repeated_150ms_transport_gaps() -> None:
     source = _physical_session()
     omitted = {
         timestamp
@@ -532,8 +572,8 @@ def test_relative_basic_projection_rejects_repeated_150ms_transport_gaps() -> No
         ),
     )
 
-    assert result.quality_status is LocalQualityStatus.DEGRADED
-    assert result.withheld_reason_map["left_load_percent"] == "GAP_TOO_LARGE"
+    assert result.quality_status is LocalQualityStatus.VALID
+    assert result.relative_heatmap is not None
 
 
 def test_valid_physical_result_builds_nondiagnostic_basic_ready_report() -> None:

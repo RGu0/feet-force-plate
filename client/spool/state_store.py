@@ -29,7 +29,8 @@ from techflex_cloud_foundation.contracts.client_sync import (
     SubjectRecoveryAuthorization,
     canonical_sha256,
 )
-from techflex_cloud_foundation import OperationState, SqliteOperationStore
+from techflex_cloud_foundation.contracts.cloud import ValidityStatus
+from techflex_cloud_foundation import OperationState, ReliableOperation, SqliteOperationStore
 
 
 SCHEMA_VERSION = 14
@@ -191,7 +192,7 @@ class ValidLocalStorageSnapshot:
 
 @dataclass(frozen=True, slots=True)
 class SyncHandoff:
-    """One durably leased valid-session upload handoff."""
+    """One durably leased capture upload handoff."""
 
     session_id: str
     subject_uuid: str
@@ -200,6 +201,7 @@ class SyncHandoff:
     ended_at_ns: int
     manifest_sha256: str
     attempt_count: int
+    local_quality_outcome: ValidityStatus = ValidityStatus.VALID
 
 
 @dataclass(frozen=True, slots=True)
@@ -617,7 +619,18 @@ class StateStore:
                 """SELECT session_id, manifest_sha256, created_at_ns, operation_id,
                     cloud_confirmed_at_ns FROM sync_handoffs"""
             ).fetchall()
+            awaiting_decisions: set[str] = set()
+            if any(row[3] is None for row in rows) and "sessions" in self.table_names():
+                awaiting_decisions = {
+                    str(row[0]) for row in self._connection.execute(
+                        """SELECT session_id FROM sync_handoffs JOIN sessions USING(session_id)
+                        WHERE operation_id IS NULL AND lifecycle_status='CLOSED'
+                            AND validity_status='UNKNOWN'"""
+                    )
+                }
             for row in rows:
+                if str(row[0]) in awaiting_decisions:
+                    continue
                 if row[3] is not None:
                     try:
                         self._queue.get(UUID(str(row[3])))
@@ -885,8 +898,17 @@ class StateStore:
         artifacts: tuple[ValidArtifactRecord, ...] = (),
         upload_envelope: FormalUploadEnvelope | None = None,
         upload_credential: CaptureCredential | None = None,
+        local_quality_outcome: ValidityStatus = ValidityStatus.VALID,
     ) -> None:
-        """Atomically register only a fully validated, already-promoted session."""
+        """Atomically register an already-promoted capture and its upload handoff."""
+
+        if local_quality_outcome not in {
+            ValidityStatus.VALID, ValidityStatus.INVALID, ValidityStatus.INCOMPLETE,
+            ValidityStatus.UNKNOWN,
+        }:
+            raise ValueError("unsupported local quality outcome")
+        if local_quality_outcome in {ValidityStatus.INVALID, ValidityStatus.INCOMPLETE} and artifacts:
+            raise ValueError("non-valid captures can only register original segments")
 
         if not session_id or not subject_uuid or not versions_json:
             raise ValueError("session identity and versions are required")
@@ -943,11 +965,12 @@ class StateStore:
                 """INSERT INTO sessions(
                     session_id, subject_uuid, consent_id, lifecycle_status,
                     validity_status, started_at_ns, ended_at_ns, versions_json
-                ) VALUES (?, ?, ?, 'CLOSED', 'VALID', ?, ?, ?)""",
+                ) VALUES (?, ?, ?, 'CLOSED', ?, ?, ?, ?)""",
                 (
                     session_id,
                     subject_uuid,
                     consent_id,
+                    local_quality_outcome.value,
                     started_at_ns,
                     ended_at_ns,
                     versions_json,
@@ -986,7 +1009,10 @@ class StateStore:
                     for artifact in artifacts
                 ],
             )
-            operation = new_operation(session_id, manifest_sha256, ended_at_ns)
+            operation = (
+                None if local_quality_outcome is ValidityStatus.UNKNOWN
+                else new_operation(session_id, manifest_sha256, ended_at_ns)
+            )
             self._connection.execute(
                 """INSERT INTO sync_handoffs(
                     session_id, manifest_sha256, created_at_ns, upload_envelope,
@@ -998,19 +1024,51 @@ class StateStore:
                     ended_at_ns,
                     encrypted_upload_envelope,
                     encrypted_credential,
-                    str(operation.operation_id),
+                    str(operation.operation_id) if operation is not None else None,
                 ),
             )
-            self._queue.enqueue(operation)
-            # An entry already stored under this session's key (left behind by a
-            # deletion that skipped the purge) would make enqueue a silent no-op.
-            try:
-                self._queue.get(operation.operation_id)
-            except KeyError:
-                raise RuntimeError(
-                    "an upload queue entry already exists for this session; "
-                    "the commit was rolled back"
-                ) from None
+            if operation is not None:
+                self._enqueue_capture_operation(operation)
+
+    def _enqueue_capture_operation(self, operation: ReliableOperation) -> None:
+        self._queue.enqueue(operation)
+        try:
+            self._queue.get(operation.operation_id)
+        except KeyError:
+            raise RuntimeError(
+                "an upload queue entry already exists for this session; "
+                "the commit was rolled back"
+            ) from None
+
+    def finalize_capture_decision(self, session_id: str, outcome: ValidityStatus) -> None:
+        """Record the local verdict and release the immutable upload in one transaction."""
+        if outcome not in {ValidityStatus.VALID, ValidityStatus.INVALID, ValidityStatus.INCOMPLETE}:
+            raise ValueError("a final local quality outcome is required")
+        with self._lock, self._connection:
+            if not self._finalize_capture_decision(session_id, outcome):
+                raise ValueError("capture is not awaiting a local judgment")
+
+    def _finalize_capture_decision(self, session_id: str, outcome: ValidityStatus) -> bool:
+        changed = self._connection.execute(
+            """UPDATE sessions SET validity_status=?
+            WHERE session_id=? AND lifecycle_status='CLOSED' AND validity_status='UNKNOWN'
+                AND EXISTS (SELECT 1 FROM sync_handoffs
+                            WHERE session_id=? AND operation_id IS NULL)""",
+            (outcome.value, session_id, session_id),
+        ).rowcount
+        if not changed:
+            return False
+        digest, created_at_ns = self._connection.execute(
+            "SELECT manifest_sha256, created_at_ns FROM sync_handoffs WHERE session_id=?",
+            (session_id,),
+        ).fetchone()
+        operation = new_operation(session_id, str(digest), int(created_at_ns))
+        self._enqueue_capture_operation(operation)
+        self._connection.execute(
+            "UPDATE sync_handoffs SET operation_id=? WHERE session_id=?",
+            (str(operation.operation_id), session_id),
+        )
+        return True
 
     def sync_handoff_credential(self, session_id: str) -> CaptureCredential | None:
         with self._lock:
@@ -1073,7 +1131,8 @@ class StateStore:
         return [
             str(row[0])
             for row in rows
-            if self._queue.get(UUID(str(row[1]))).state is not OperationState.CONFIRMED
+            if row[1] is None
+            or self._queue.get(UUID(str(row[1]))).state is not OperationState.CONFIRMED
         ]
 
     def sync_handoff_envelope(self, session_id: str) -> FormalUploadEnvelope:
@@ -1229,7 +1288,7 @@ class StateStore:
         with self._lock:
             rows = self._connection.execute(
                 """SELECT session_id, operation_id FROM sync_handoffs
-                WHERE upload_envelope IS NOT NULL
+                WHERE upload_envelope IS NOT NULL AND operation_id IS NOT NULL
                 ORDER BY created_at_ns, session_id"""
             ).fetchall()
             candidates: list[str] = []
@@ -1392,7 +1451,8 @@ class StateStore:
                     return None
                 row = self._connection.execute(
                     """SELECT handoff.session_id, session.subject_uuid, session.consent_id,
-                        session.started_at_ns, session.ended_at_ns, handoff.manifest_sha256
+                        session.started_at_ns, session.ended_at_ns, handoff.manifest_sha256,
+                        session.validity_status
                     FROM sync_handoffs AS handoff
                     JOIN sessions AS session USING(session_id)
                     WHERE handoff.operation_id=?""",
@@ -1410,6 +1470,7 @@ class StateStore:
                     ended_at_ns=int(row[4]),
                     manifest_sha256=str(row[5]),
                     attempt_count=self._queue.get(operation.operation_id).attempt_count,
+                    local_quality_outcome=ValidityStatus(str(row[6])),
                 )
 
     def sync_handoff_segments(self, session_id: str) -> tuple[SyncHandoffSegment, ...]:
@@ -1654,10 +1715,18 @@ class StateStore:
                 SET state='PENDING', attempt_count=attempt_count+1
                 WHERE state='UPLOADING'"""
             ).rowcount
+            waiting_for_decision = self._connection.execute(
+                """SELECT session_id FROM sync_handoffs JOIN sessions USING(session_id)
+                WHERE operation_id IS NULL AND lifecycle_status='CLOSED'
+                    AND validity_status='UNKNOWN'"""
+            ).fetchall()
+            for (session_id,) in waiting_for_decision:
+                self._finalize_capture_decision(str(session_id), ValidityStatus.INCOMPLETE)
+            sessions += len(waiting_for_decision)
             handoffs = sum(
                 1
                 for row in self._connection.execute(
-                    "SELECT operation_id FROM sync_handoffs"
+                    "SELECT operation_id FROM sync_handoffs WHERE operation_id IS NOT NULL"
                 ).fetchall()
                 if self._queue.get(UUID(str(row[0]))).state is OperationState.LEASED
             )

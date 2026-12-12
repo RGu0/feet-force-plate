@@ -307,6 +307,7 @@ def process_committed_physical_session(
     subject_display_id: str,
     captured_at: datetime,
     generated_at: datetime,
+    delivered_frame_counts: tuple[int, ...] | None = None,
 ) -> PhysicalLocalProcessingOutcome:
     """Compose committed physical input, BASIC report, and supporting sync handoff."""
 
@@ -319,6 +320,7 @@ def process_committed_physical_session(
         key_provider=key_provider,
         protocol_context=protocol_context,
         parameters=parameters,
+        delivered_frame_counts=delivered_frame_counts,
     )
     snapshot = queue_supporting_local_analysis(
         store,

@@ -100,7 +100,7 @@ class RecoveryScanner:
     def scan(self, *, recovered_at_ns: int) -> ScanResult:
         self._segment_root.mkdir(parents=True, exist_ok=True)
         # Active validity-gated captures have no formal session until promotion.
-        # A restart must discard their encrypted temporary data before scanning
+        # A restart must move their encrypted temporary data aside before scanning
         # recoverable promoted sessions and sealed artifacts.
         interrupted_staging_discarded = ValidSessionStager.discard_interrupted_staging(
             self._repository_root

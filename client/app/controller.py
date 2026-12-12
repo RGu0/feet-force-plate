@@ -8,6 +8,7 @@ import time
 from typing import Protocol
 
 from PySide6.QtCore import QTimer
+from techflex_cloud_foundation.contracts.cloud import ValidityStatus
 
 from client.hardware_standardization.ports import HardwareUiFailure
 from client.workflow.consent import (
@@ -285,11 +286,16 @@ class ApplicationController:
         self._coordinator.complete_acquisition()
         self.refresh()
 
+    @property
+    def current_session_id(self) -> str | None:
+        return self._coordinator.state.session_id
+
     def on_live_hardware_capture_completed(
         self,
         result: object,
         *,
         record_attestations: Callable[..., None],
+        finalize_local_decision: Callable[[str, ValidityStatus], None] | None = None,
     ) -> None:
         """Continue only from a committed worker result and explicit UI attestation."""
 
@@ -314,16 +320,41 @@ class ApplicationController:
 
         session_id = state.session_id
 
+        def store_local_decision(outcome: ValidityStatus) -> bool:
+            if not getattr(result, "awaiting_local_decision", False):
+                return True
+            try:
+                if finalize_local_decision is None:
+                    raise RuntimeError("local capture decision storage is unavailable")
+                finalize_local_decision(session_id, outcome)
+            except Exception:
+                self._coordinator.handle_hardware_failure(
+                    error=ClientError(
+                        code="E-DAT-102",
+                        operator_message="原始数据已保存，但本次判定未能保存，未生成基础报告",
+                        action=ClientAction.CONTACT_SUPPORT,
+                    )
+                )
+                self.refresh()
+                return False
+            return True
+
         def accept(completed: tuple[bool, ...]) -> None:
+            if len(completed) != 4 or not all(completed):
+                decline()
+                return
             record_attestations(
                 session_id,
                 completed,
                 captured_windows=tuple(result.stage_windows),
             )
-            self._coordinator.complete_acquisition()
-            self.refresh()
+            if store_local_decision(ValidityStatus.VALID):
+                self._coordinator.complete_acquisition()
+                self.refresh()
 
         def decline() -> None:
+            if not store_local_decision(ValidityStatus.INVALID):
+                return
             self._coordinator.handle_hardware_failure(
                 error=ClientError(
                     code="E-OPR-001",

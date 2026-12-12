@@ -38,9 +38,6 @@ _WITHHELD_REASON = "LOCAL_PHYSICAL_FEATURE_NOT_CUSTOMER_RELEASED"
 _RELATIVE_BASIC_VERSION = "physical-relative-basic/2.0"
 _MINIMUM_RELATIVE_SAMPLE_RATE_HZ = 10.0
 _MINIMUM_RELATIVE_DURATION_S = 10.0
-_MAXIMUM_RELATIVE_GAP_INTERVALS = 2.5
-_MAXIMUM_RELATIVE_GAP_S = 0.25
-_MAXIMUM_RELATIVE_EXCESS_GAP_FRACTION = 0.01
 _NON_SCALAR_STAGE_FIELDS = frozenset(
     {
         "stage_id",
@@ -99,6 +96,7 @@ def analyze_committed_physical_session(
     key_provider: KeyProvider,
     protocol_context: StaticBalanceProtocolContext,
     parameters: FeatureParameters,
+    delivered_frame_counts: tuple[int, ...] | None = None,
 ) -> LocalAnalysisResult:
     """Read one CLOSED/VALID encrypted session and analyze it entirely locally."""
 
@@ -108,13 +106,19 @@ def analyze_committed_physical_session(
         store=store,
         key_provider=key_provider,
     )
-    return analyze_physical_session(session, protocol_context, parameters)
+    return analyze_physical_session(
+        session,
+        protocol_context,
+        parameters,
+        delivered_frame_counts=delivered_frame_counts,
+    )
 
 
 def analyze_physical_session(
     session: PhysicalPressureSession,
     protocol_context: StaticBalanceProtocolContext,
     parameters: FeatureParameters,
+    delivered_frame_counts: tuple[int, ...] | None = None,
 ) -> LocalAnalysisResult:
     """Generate a versioned local supporting result without any network call."""
 
@@ -155,7 +159,7 @@ def analyze_physical_session(
             feature_set.parameters_sha256,
         )
     )
-    release_failure = _relative_release_failure(session, protocol_context)
+    release_failure = _relative_release_failure(session, protocol_context, delivered_frame_counts)
     if release_failure is None:
         stage_projections = _relative_stage_projections(
             session,
@@ -206,6 +210,7 @@ def analyze_physical_session(
 def _relative_release_failure(
     session: PhysicalPressureSession,
     protocol_context: StaticBalanceProtocolContext,
+    delivered_frame_counts: tuple[int, ...] | None = None,
 ) -> str | None:
     for stage_index, stage in enumerate(protocol_context.stages):
         last_stage = stage_index == len(protocol_context.stages) - 1
@@ -218,28 +223,21 @@ def _relative_release_failure(
             ],
             dtype=np.float64,
         )
-        deltas = np.diff(timestamps)
-        nominal_interval = float(np.median(deltas)) if deltas.size else 0.0
-        sample_rate = 1.0 / nominal_interval if nominal_interval > 0 else 0.0
-        if sample_rate < _MINIMUM_RELATIVE_SAMPLE_RATE_HZ:
-            return "SAMPLE_RATE_TOO_LOW"
         observed_duration = (
             float(timestamps[-1] - timestamps[0]) if timestamps.size > 1 else 0.0
         )
-        if nominal_interval <= 0 or not deltas.size or observed_duration <= 0:
-            return "GAP_TOO_LARGE"
-        oversized_gaps = deltas[
-            deltas > nominal_interval * _MAXIMUM_RELATIVE_GAP_INTERVALS
-        ]
-        excess_gap_duration = float(
-            np.sum(oversized_gaps - nominal_interval, dtype=np.float64)
+        # Delivered frames over elapsed time, so long gaps count against the floor.
+        # Frames reconstructed after integrity events were never delivered.
+        delivered = (
+            timestamps.size
+            if delivered_frame_counts is None
+            else min(delivered_frame_counts[stage_index], timestamps.size)
         )
-        if (
-            float(np.max(deltas)) > _MAXIMUM_RELATIVE_GAP_S
-            or excess_gap_duration / observed_duration
-            > _MAXIMUM_RELATIVE_EXCESS_GAP_FRACTION
-        ):
-            return "GAP_TOO_LARGE"
+        sample_rate = (
+            (delivered - 1) / observed_duration if observed_duration > 0 else 0.0
+        )
+        if sample_rate < _MINIMUM_RELATIVE_SAMPLE_RATE_HZ:
+            return "SAMPLE_RATE_TOO_LOW"
         if observed_duration < _MINIMUM_RELATIVE_DURATION_S:
             return "DURATION_TOO_SHORT"
     return None

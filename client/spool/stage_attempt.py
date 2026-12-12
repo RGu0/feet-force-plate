@@ -3,16 +3,28 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+import json
+import os
 from pathlib import Path
 import shutil
 import uuid
 
 from client.device.protocol import RawFrame
 
-from techflex_cloud_foundation.durability import fsync_directory
+from techflex_cloud_foundation.durability import atomic_write, fsync_directory
 
 from .segments import ImmutableSegmentWriter, SealedSegment, read_segment
-from .state_store import KeyProvider
+from .state_store import KeyProvider, SensitiveBlobCodec
+
+
+INTERRUPTED_ATTEMPT_RECORD = "interrupted.json"
+
+
+def interrupted_attempt_archive(root: str | Path) -> Path:
+    """Local-only home for frames of stage attempts that had to be redone."""
+
+    spool = Path(root)
+    return spool.with_name(f"{spool.name}-interrupted")
 
 
 _SEALED_ATTEMPT_PROVENANCE = object()
@@ -97,6 +109,7 @@ class StageAttemptSpool:
         self._session_id = session_id
         self._stage_id = stage_id
         self._key_provider = key_provider
+        self._root = Path(root)
         # Stage spools are disposable, globally unique by their random attempt
         # identifier, and must remain below the Windows legacy path limit even
         # when the installation directory is deeply nested.  Keep no session or
@@ -145,6 +158,10 @@ class StageAttemptSpool:
         if sealed is not None:
             self._sealed_segments.append(sealed)
 
+    @property
+    def has_frames(self) -> bool:
+        return self._has_open_frames or bool(self._sealed_segments)
+
     def seal(self) -> SealedStageAttempt:
         """Close and return the authenticated provenance-bound stage result."""
 
@@ -182,3 +199,41 @@ class StageAttemptSpool:
         if self._staging_directory.exists():
             shutil.rmtree(self._staging_directory)
             fsync_directory(self._staging_directory.parent)
+
+    def retain_interrupted(self, *, reason: str) -> None:
+        """Keep the captured frames of an attempt that will not be merged."""
+
+        if self._discarded:
+            raise RuntimeError("stage attempt has been discarded")
+        if not reason:
+            raise ValueError("retention reason is required")
+        if not self.has_frames:
+            self.discard(reason=reason)
+            return
+        if self._has_open_frames:
+            self._sealed_segments.append(self._writer.close())
+            self._has_open_frames = False
+        record = {
+            "schema_version": "interrupted-attempt/1",
+            "session_id": self._session_id,
+            "stage_id": self._stage_id,
+            "attempt_id": self._attempt_id,
+            "reason": reason,
+            "segment_names": [segment.path.name for segment in self._sealed_segments],
+        }
+        atomic_write(
+            self._staging_directory / INTERRUPTED_ATTEMPT_RECORD,
+            SensitiveBlobCodec(self._key_provider).encrypt(
+                json.dumps(record).encode("utf-8"),
+                context=f"interrupted-attempt:{self._staging_directory.name}",
+            ),
+        )
+        archive = interrupted_attempt_archive(self._root)
+        archive.mkdir(exist_ok=True)
+        target = archive / self._staging_directory.name
+        os.rename(self._staging_directory, target)
+        fsync_directory(self._staging_directory.parent)
+        fsync_directory(archive)
+        fsync_directory(archive.parent)
+        self._staging_directory = target
+        self._discarded = True

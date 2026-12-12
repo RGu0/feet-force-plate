@@ -278,6 +278,29 @@ def test_live_capture_forwards_captured_windows_to_analysis_attestations(qtbot) 
     assert coordinator.state.step is ScreeningStep.BASIC_REPORT
 
 
+def test_closing_the_live_confirmation_records_invalid_and_skips_report(qtbot) -> None:
+    coordinator = _Coordinator()
+    coordinator._state = WorkflowState(
+        step=ScreeningStep.FINALIZING, session_id="physical-session-1",
+    )
+    controller = ApplicationController(coordinator)
+    qtbot.addWidget(controller.window)
+    decisions = []
+
+    controller.on_live_hardware_capture_completed(
+        SimpleNamespace(committed=True, awaiting_local_decision=True, stage_windows=()),
+        record_attestations=lambda *args, **kwargs: None,
+        finalize_local_decision=lambda session_id, outcome: decisions.append(
+            (session_id, outcome.value)
+        ),
+    )
+    assert not decisions
+    controller.window._live_stage_attestation_dialog.reject()
+    assert decisions == [("physical-session-1", "INVALID")]
+    assert coordinator.hardware_failures[-1].code == "E-OPR-001"
+    assert coordinator.state.step is not ScreeningStep.BASIC_REPORT
+
+
 def test_live_capture_preserves_the_hardware_quality_failure_category(qtbot) -> None:
     coordinator = _Coordinator()
     coordinator._state = WorkflowState(

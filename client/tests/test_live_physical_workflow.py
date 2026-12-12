@@ -13,6 +13,10 @@ from client.device.protocol import RawFrame
 from client.device.stage_windows import CapturedStageWindow, StageRecordingGate
 from client.hardware_standardization.do_p4864 import DoP4864StandardizationAdapter
 from client.hardware_standardization.models import BaselineReference
+from client.hardware_standardization.quality import (
+    HardwareDataValidity,
+    HardwareQualityEvaluation,
+)
 from client.hardware_standardization.dynamic_defect_mask import (
     DynamicDefectEntry,
     DynamicDefectMask,
@@ -65,8 +69,9 @@ def test_formal_session_ends_heartbeat_even_on_storage_error(terminal_action) ->
     lease.end_capture.assert_called_once_with()
 
 
+@pytest.mark.parametrize("processing_raises", [False, True])
 def test_formal_live_capture_keeps_subject_and_session_identities_distinct(
-    tmp_path,
+    tmp_path, monkeypatch, processing_raises,
 ) -> None:
     key = _Key()
     institution = InstitutionLocalStore.open(
@@ -129,6 +134,7 @@ def test_formal_live_capture_keeps_subject_and_session_identities_distinct(
             dynamic_defect_mask_loader=lambda: (
                 mask_loads.append("loaded") or frozen_mask
             ),
+            integration_raw_archive=True,
             wall_time_ns=lambda: 1_786_406_400_000_000_000,
         )
         adapter = DoP4864StandardizationAdapter.observed_compact_8bit()
@@ -208,7 +214,7 @@ def test_formal_live_capture_keeps_subject_and_session_identities_distinct(
         for stage_id in protocol.stage_ids:
             institution.mark_stage_complete(session_id, stage_id)
         matrix = np.zeros((48, 64), dtype=np.uint8)
-        matrix[4, 3] = 255
+        matrix[3:6, 2:5] = 255
         state.stager.append(RawFrame(
             values=matrix,
             host_monotonic_ns=1_000_000_000,
@@ -218,7 +224,32 @@ def test_formal_live_capture_keeps_subject_and_session_identities_distinct(
             device_timestamp_ns=None,
             quality_flags=frozenset(),
         ))
+        if processing_raises:
+            monkeypatch.setattr(
+                state.quality_gate, "evaluate", Mock(side_effect=RuntimeError("fixture error"))
+            )
+        else:
+            # Saturation no longer invalidates (R7); inject a conversion failure
+            # to keep covering retention of an invalid capture.
+            monkeypatch.setattr(
+                state.quality_gate, "evaluate", Mock(return_value=HardwareQualityEvaluation(
+                    HardwareDataValidity.INVALID,
+                    ("FORCE_CONVERSION_OR_SATURATION_FAILED",),
+                    failure_diagnostic={"condition": "FIXTURE_CONVERSION_FAILURE"},
+                ))
+            )
         outcome = capture._finalize_session(session_id, state)
+        if processing_raises:
+            assert outcome.ui_failure.code.value == "HARDWARE_PROCESSING_FAILED"
+            _, frames = read_failed_capture(
+                tmp_path / "spool", session_id=session_id, key_provider=key
+            )
+            assert len(frames) == 1
+            np.testing.assert_array_equal(frames[0].values, matrix)
+            handoff = physical_store.lease_sync_handoff(now_ns=1_786_406_400_000_000_000)
+            assert handoff.session_id == session_id
+            assert handoff.local_quality_outcome.value == "INVALID"
+            return
         assert outcome.ui_failure.code.value == "FORCE_CONVERSION_FAILED"
         sessions.mark_incomplete(session_id)
 
@@ -250,22 +281,11 @@ def test_formal_live_capture_keeps_subject_and_session_identities_distinct(
         )
         failure = diagnostic["failure"]
         assert isinstance(failure, dict)
-        assert "ADC_OR_FORCE_MODEL_SATURATED" in failure.pop("frame_flags")
-        assert failure == {
-            "condition": "REFERENCE_VOLTAGE_REACHED",
-            "frame_source_index": 7,
-            "frame_timestamp_s": 0.0,
-            "sensor_row": 4,
-            "sensor_column": 3,
-            "raw_count": 255.0,
-            "baseline_count": 0.0,
-            "processing_count": 255.0,
-            "corrected_voltage_v": 4.096,
-            "reference_voltage_v": 4.096,
-        }
+        assert failure == {"condition": "FIXTURE_CONVERSION_FAILURE"}
         assert int(frames[0].values[4, 3]) == 255
-        with pytest.raises(KeyError):
-            physical_store.sync_handoff_state(session_id)
+        handoff = physical_store.lease_sync_handoff(now_ns=1_786_406_400_000_000_000)
+        assert handoff.session_id == session_id
+        assert handoff.local_quality_outcome.value == "INVALID"
     finally:
         physical_store.close()
         institution.close()

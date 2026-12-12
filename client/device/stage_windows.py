@@ -43,6 +43,7 @@ class StageGateSnapshot:
     stage_complete: bool
     session_complete: bool
     cancelled: bool
+    abandoned: bool = False
 
 
 class StageRecordingGate:
@@ -68,6 +69,7 @@ class StageRecordingGate:
         self._commit_in_progress = False
         self._cancel_requested = False
         self._session_failed = False
+        self._abandoned = False
         self._stage_complete = False
         self._session_complete = False
         self._cancelled = False
@@ -89,7 +91,7 @@ class StageRecordingGate:
         if duration_seconds <= 0:
             raise ValueError("stage duration must be positive")
         with self._lock:
-            if self._session_failed:
+            if self._session_failed or self._abandoned:
                 raise RuntimeError("recording session has failed")
             if self._session_complete:
                 raise RuntimeError("all expected stages are already complete")
@@ -173,6 +175,14 @@ class StageRecordingGate:
             self._cancelled = True
             return True
 
+    def request_abandonment(self) -> None:
+        """End the session while letting a worker-owned merge finish."""
+        with self._lock:
+            self._abandoned = True
+            if not self._commit_in_progress:
+                self._cancel_requested = True
+                self._cancelled = True
+
     def begin_stage_commit(self, window: CapturedStageWindow) -> bool:
         """Let the worker atomically accept cancellation or own merge-and-ack."""
 
@@ -253,6 +263,7 @@ class StageRecordingGate:
                 stage_complete=self._stage_complete,
                 session_complete=self._session_complete,
                 cancelled=self._cancelled,
+                abandoned=self._abandoned,
             )
 
 

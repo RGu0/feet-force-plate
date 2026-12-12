@@ -13,7 +13,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from math import isfinite
 
-from .models import CellStatus, PhysicalArrayFrame
+from .models import CellStatus, PhysicalArrayFrame, PhysicalArraySession
 from .quality import HardwareDataValidity, HardwareQualityEvaluation
 
 
@@ -135,7 +135,11 @@ def export_committed_valid_hardware_session(
     if evaluation.physical_session is None:  # Defensive: the gate enforces this too.
         raise PublicPressureExportError("valid hardware result is missing physical observations")
 
-    source = evaluation.physical_session
+    return export_estimated_pressure(evaluation.physical_session)
+
+
+def export_estimated_pressure(source: PhysicalArraySession) -> PhysicalPressureSession:
+    """Project an already accepted observation into the analysis contract."""
     active_indices = tuple(
         index for index, cell in enumerate(source.cells) if cell.status is CellStatus.ACTIVE
     )

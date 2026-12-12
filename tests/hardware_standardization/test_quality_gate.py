@@ -95,54 +95,71 @@ def test_isolated_bad_cell_is_repaired_from_four_orthogonal_neighbours() -> None
     assert output.estimated_force_n[source_index] > 0
 
 
-def test_adjacent_or_saturated_bad_cells_invalidate_the_whole_capture() -> None:
+def _evaluate(values: np.ndarray, **gate_options):
+    return DoP4864HardwareQualityGate(
+        baseline_reference=gate_options.pop("baseline", _baseline()), **gate_options
+    ).evaluate(session_id="r7", frames=(_frame(values, timestamp_ns=10, source_index=0),))
+
+
+def test_adjacent_edge_and_many_bad_cells_are_interpolated_not_rejected() -> None:
+    bad = frozenset({0, 100, 101, 700})
     values = np.full((48, 64), 10, dtype=np.uint8)
-    clustered = DoP4864HardwareQualityGate(
-        baseline_reference=_baseline(),
-        policy=BadPointPolicy(known_bad_source_indices=frozenset({100, 101})),
-    ).evaluate(
-        session_id="cluster",
-        frames=(_frame(values, timestamp_ns=10, source_index=0), _frame(values, timestamp_ns=20, source_index=1)),
-    )
-    values[4, 2] = 255
-    saturated = DoP4864HardwareQualityGate(baseline_reference=_baseline()).evaluate(
-        session_id="saturated",
-        frames=(_frame(values, timestamp_ns=10, source_index=0), _frame(values, timestamp_ns=20, source_index=1)),
-    )
+    for index in bad:
+        values[index % 48, index // 48] = 200
 
-    assert clustered.validity is HardwareDataValidity.INVALID
-    assert clustered.reasons == ("ADJACENT_BAD_CELL_CLUSTER",)
-    assert saturated.validity is HardwareDataValidity.INVALID
-    assert saturated.reasons == ("FORCE_CONVERSION_OR_SATURATION_FAILED",)
+    result = _evaluate(values, policy=BadPointPolicy(known_bad_source_indices=bad))
+
+    assert result.validity is HardwareDataValidity.VALID
+    assert result.repaired_source_indices == tuple(sorted(bad))
+    output = result.physical_session.frames[0]
+    assert all(output.repaired_count[index] == 10.0 for index in bad)
 
 
-def test_two_isolated_bad_cells_are_repaired_but_edge_or_unstable_baseline_is_rejected() -> None:
+def test_noisy_baseline_cells_do_not_invalidate() -> None:
     values = np.full((48, 64), 10, dtype=np.uint8)
-    first, second = 100, 700
-    for source_index in (first, second):
-        values[source_index % 48, source_index // 48] = 255
-    frames = (
-        _frame(values, timestamp_ns=10, source_index=0),
-        _frame(values, timestamp_ns=20, source_index=1),
-    )
-    repaired = DoP4864HardwareQualityGate(
-        baseline_reference=_baseline(),
-        policy=BadPointPolicy(known_bad_source_indices=frozenset({first, second})),
-    ).evaluate(session_id="two-isolated", frames=frames)
-    edge = DoP4864HardwareQualityGate(
-        baseline_reference=_baseline(),
-        policy=BadPointPolicy(known_bad_source_indices=frozenset({0})),
-    ).evaluate(session_id="edge", frames=frames)
-    unstable = DoP4864HardwareQualityGate(
-        baseline_reference=_baseline(noisy={100: 2.0, 700: 2.0, 1300: 2.0})
-    ).evaluate(session_id="unstable", frames=frames)
 
-    assert repaired.validity is HardwareDataValidity.VALID
-    assert repaired.repaired_source_indices == (first, second)
-    assert edge.validity is HardwareDataValidity.INVALID
-    assert edge.reasons == ("BAD_CELL_CANNOT_BE_REPAIRED_AT_BOARD_EDGE",)
-    assert unstable.validity is HardwareDataValidity.INVALID
-    assert unstable.reasons == ("TOO_MANY_PERSISTENT_BAD_CELLS",)
+    result = _evaluate(values, baseline=_baseline(noisy={100: 2.0, 700: 2.0, 1300: 2.0}))
+
+    assert result.validity is HardwareDataValidity.VALID
+
+
+def test_saturated_block_takes_values_from_beyond_its_neighbours() -> None:
+    values = np.full((48, 64), 40, dtype=np.uint8)
+    values[40:47, 30:40] = 255
+    raw_before = values.copy()
+
+    result = _evaluate(values)
+
+    assert result.validity is HardwareDataValidity.VALID
+    output = result.physical_session.frames[0]
+    centre = 43 + 48 * 34
+    assert output.raw_count[centre] == 255
+    assert output.repaired_count[centre] == 40.0
+    assert output.repaired_cell_mask[centre]
+    assert np.array_equal(values, raw_before)
+
+
+def test_a_board_with_no_healthy_cell_still_converts_without_rewriting_raw() -> None:
+    values = np.full((48, 64), 255, dtype=np.uint8)
+
+    result = _evaluate(values)
+
+    assert result.validity is HardwareDataValidity.VALID
+    output = result.physical_session.frames[0]
+    assert output.raw_count[0] == 255
+    assert output.repaired_count[0] == 254.0
+    assert np.isfinite(output.estimated_force_n[0])
+
+
+def test_several_dead_lines_do_not_invalidate() -> None:
+    values = np.full((48, 64), 10, dtype=np.uint8)
+    values[[20, 24, 28], :] = 0
+
+    result = _evaluate(values)
+
+    assert result.validity is HardwareDataValidity.VALID
+    output = result.physical_session.frames[0]
+    assert all(output.repaired_count[row] == 10.0 for row in (20, 24, 28))
 
 
 def test_single_frame_horizontal_line_is_repaired_before_standardization_with_audit_metadata() -> None:

@@ -37,7 +37,6 @@ def test_single_horizontal_drop_line_uses_pre_interpolation_directional_interpol
 
     result = repair_sensor_defects(
         _frames(values, count=1),
-        policy=SensorDefectRepairPolicy(maximum_repaired_fraction_per_frame=0.1),
     )
 
     assert result.valid
@@ -61,10 +60,7 @@ def test_single_vertical_drop_line_uses_pre_interpolation_row_median_window_five
 
     result = repair_sensor_defects(
         _frames(values, count=1),
-        policy=SensorDefectRepairPolicy(
-            median_window=5,
-            maximum_repaired_fraction_per_frame=0.1,
-        ),
+        policy=SensorDefectRepairPolicy(median_window=5),
     )
 
     assert result.valid
@@ -86,7 +82,6 @@ def test_directional_interpolation_preserves_a_cross_line_gradient() -> None:
 
     result = repair_sensor_defects(
         _frames(values, count=1),
-        policy=SensorDefectRepairPolicy(maximum_repaired_fraction_per_frame=0.1),
     )
 
     assert result.valid
@@ -116,29 +111,30 @@ def test_one_sided_contact_edge_is_not_repaired_as_a_sensor_line() -> None:
     assert not np.any(result.frames[0].repair_mask)
 
 
-def test_edge_cluster_multi_line_and_excessive_coverage_are_rejected() -> None:
+def test_edge_cluster_multi_line_and_wide_coverage_are_repaired() -> None:
     values = np.full((13, 17), 100.0)
-    edge = repair_sensor_defects(_frames(values), known_bad_cells=frozenset({(0, 4)}))
-    cluster = repair_sensor_defects(
-        _frames(values), known_bad_cells=frozenset({(4, 4), (4, 5)})
+    bad = frozenset({(0, 4), (4, 4), (4, 5)})
+    for cell in bad:
+        values[cell] = 255.0
+    known = repair_sensor_defects(_frames(values), known_bad_cells=bad)
+
+    lines = np.full((13, 17), 100.0)
+    lines[4, :] = 0.0
+    lines[8, :] = 0.0
+    multi_line = repair_sensor_defects(_frames(lines, count=1))
+
+    assert known.valid
+    assert all(known.frames[0].values[cell] == 100.0 for cell in bad)
+    assert multi_line.valid
+    assert np.all(multi_line.frames[0].values[[4, 8], :] == 100.0)
+
+
+def test_only_a_mask_outside_the_layout_is_rejected() -> None:
+    result = repair_sensor_defects(
+        _frames(np.full((9, 11), 10.0)), known_bad_cells=frozenset({(9, 0)})
     )
-    values[4, :] = 0.0
-    values[8, :] = 0.0
-    multi_line = repair_sensor_defects(_frames(values, count=1))
 
-    assert edge.reasons == ("BAD_CELL_CANNOT_BE_REPAIRED_AT_BOARD_EDGE",)
-    assert cluster.reasons == ("ADJACENT_BAD_CELL_CLUSTER",)
-    assert multi_line.reasons == ("TOO_MANY_SENSOR_DEFECT_LINES_IN_FRAME",)
-
-
-def test_single_line_over_the_declared_repair_coverage_limit_is_rejected() -> None:
-    values = np.zeros((13, 17), dtype=np.float64)
-    values[3:10, 2:15] = 100.0
-    values[6, 2:15] = 0.0
-
-    result = repair_sensor_defects(_frames(values, count=1))
-
-    assert result.reasons == ("EXCESSIVE_SENSOR_REPAIR_COVERAGE",)
+    assert result.reasons == ("BAD_CELL_OUTSIDE_DECLARED_LAYOUT",)
 
 
 def test_saved_tandem_reference_replays_a_persistent_horizontal_line_before_display_scaling() -> None:

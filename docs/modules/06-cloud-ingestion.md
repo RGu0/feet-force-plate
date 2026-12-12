@@ -72,6 +72,9 @@ tenant/{tenant_uuid}/sessions/{session_uuid}/segments/{index}-{sha256_prefix}.ff
 
 验证通过后原子更新为 `INGESTED` 并发布一次幂等事件。事件发布失败采用事务外盒模式或等价机制重试。
 
+自 RAY-1041 R7 起，终端基础报告不再做饱和或坏线拒绝；饱和检测属于线上报告生成环节，
+由本项目另按 RAY-1115 实现，实现前线上不做该检查。
+
 ## 6. 隔离与错误
 
 - 未知模式版本：保留原始数据，进入 `SCHEMA_UNSUPPORTED`；
@@ -109,6 +112,13 @@ staging + fsync + atomic rename 和不可变键；接口保持可替换，规模
 分布式对象存储。License 状态只阻止新会话；既有会话的
 **upload and report access continue**。IP:7443 不是正式商业入口，后者需要
 **domain + public CA + 443**。
+
+## 新采集原始数据归档（RAY-1041、RAY-1042）
+
+客户端上传磁盘上的原始加密分段。上传清单记录同一会话的有效性以及分段摘要，
+归档和回执不改变原始计数。integration 启用原始数据归档后，标为 `INVALID` 或
+`INCOMPLETE` 的足压会话可取得入库回执。此类会话不进入正式分析与报告流程。
+本地诊断仍可读取保留的原始分段。此通道只接收新上传。
 
 ## 本机可控联调
 
