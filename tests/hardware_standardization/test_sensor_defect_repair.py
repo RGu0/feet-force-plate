@@ -3,6 +3,8 @@ from __future__ import annotations
 from pathlib import Path
 
 import numpy as np
+import pytest
+
 from client.hardware_standardization.defect_repair import (
     SensorDefectRepairPolicy,
     SensorRepairMethod,
@@ -28,6 +30,59 @@ def test_isolated_bad_cell_uses_spatial_median_without_mutating_input() -> None:
     assert result.frames[0].repair_mask[4, 5]
     assert result.frames[0].methods[4, 5] is SensorRepairMethod.ISOLATED_SPATIAL_MEDIAN
     assert np.array_equal(values, before)
+
+
+@pytest.mark.parametrize("transpose", [False, True], ids=["row", "column"])
+def test_detected_low_line_is_not_a_donor_for_adjacent_known_bad_cell(
+    transpose: bool,
+) -> None:
+    values = np.full((11, 13), 100, dtype=np.uint8)
+    values[4, :] = 2
+    values[5, 4:7] = [10, 255, 20]
+    values[6, 4] = 30
+    no_line = values.copy()
+    no_line[4, :4] = no_line[4, 7:] = 100
+    matrices = (values.T, no_line.T) if transpose else (values, no_line)
+    before = tuple(matrix.copy() for matrix in matrices)
+    target = (5, 5)
+    bad = frozenset({target})
+
+    result = repair_sensor_defects(matrices, known_bad_cells=bad)
+    repeated = repair_sensor_defects(matrices, known_bad_cells=bad)
+
+    assert result.valid
+    expected_line = ((4,), ())
+    no_lines = ((), ())
+    assert result.detected_missing_rows_per_frame == (no_lines if transpose else expected_line)
+    assert result.detected_missing_columns_per_frame == (expected_line if transpose else no_lines)
+    assert result.frames[0].values[target] == 30  # Median of 10, 20, 30, 100, 100.
+    assert result.frames[1].values[target] == 15  # The three low donors are healthy here.
+    assert result.frames[0].repair_mask[4, 4]
+    assert result.method_counts == repeated.method_counts
+    for matrix, original, frame, replay in zip(
+        matrices, before, result.frames, repeated.frames, strict=True
+    ):
+        assert frame.repair_mask[target]
+        assert frame.methods[target] is SensorRepairMethod.ISOLATED_SPATIAL_MEDIAN
+        np.testing.assert_array_equal(matrix, original)
+        np.testing.assert_array_equal(frame.values, replay.values)
+        np.testing.assert_array_equal(frame.repair_mask, replay.repair_mask)
+        np.testing.assert_array_equal(frame.methods, replay.methods)
+
+
+def test_known_bad_cell_keeps_raw_count_when_only_donors_are_on_detected_line() -> None:
+    values = np.full((11, 13), 255, dtype=np.uint8)
+    values[4, :] = 2
+    target = (5, 5)
+    values[target] = 7
+
+    result = repair_sensor_defects((values,), known_bad_cells=frozenset({target}))
+
+    assert result.valid
+    assert result.detected_missing_rows_per_frame == ((4,),)
+    assert result.frames[0].values[target] == values[target] == 7
+    assert not result.frames[0].repair_mask[target]
+    assert result.frames[0].methods[target] is None
 
 
 def test_single_horizontal_drop_line_uses_pre_interpolation_directional_interpolation() -> None:

@@ -99,8 +99,9 @@ def repair_sensor_defects(
 
     ``known_bad_cells`` is supplied by baseline/diagnostic evidence.  Each one
     takes the median of the nearest healthy cells, searching outwards when the
-    immediate neighbours are bad too; a cell with no healthy donor anywhere
-    keeps its reading.  ``known_excluded_cells`` is an explicit, versioned
+    immediate neighbours are bad too. Detected bad rows and columns in the
+    same frame cannot donate; a cell with no healthy donor anywhere keeps its
+    reading.  ``known_excluded_cells`` is an explicit, versioned
     device/fixture calibration mask: it is set to zero in a separate processing
     matrix rather than interpolated or silently treated as anatomical contact.
     Each incoming frame independently detects a line when a large fraction of an
@@ -122,6 +123,8 @@ def repair_sensor_defects(
     if known_bad_cells & known_excluded_cells:
         return _invalid(source, "BAD_CELL_REPAIR_AND_EXCLUSION_OVERLAP")
 
+    # Preserve the line detector's input: apply the existing static repairs
+    # provisionally before deciding which rows and columns are defective.
     static_frames = tuple(
         _exclude_and_repair_known_cells(
             matrix,
@@ -139,15 +142,26 @@ def repair_sensor_defects(
         _line_candidates(frame.values, axis=1, policy=policy)
         for frame in static_frames
     )
+    # Recompute from the original counts, not from the provisional medians
+    # or interpolated line values. Only frames with both kinds of defect need it.
     repaired_frames = tuple(
         _repair_detected_lines(
-            frame,
+            _exclude_and_repair_known_cells(
+                matrix,
+                known_excluded_cells=known_excluded_cells,
+                known_bad_cells=known_bad_cells,
+                policy=policy,
+                excluded_donor_rows=rows,
+                excluded_donor_columns=columns,
+            )
+            if known_bad_cells and (rows or columns)
+            else frame,
             rows=rows,
             columns=columns,
             policy=policy,
         )
-        for frame, rows, columns in zip(
-            static_frames, rows_per_frame, columns_per_frame, strict=True
+        for matrix, frame, rows, columns in zip(
+            source, static_frames, rows_per_frame, columns_per_frame, strict=True
         )
     )
     counts = Counter(
@@ -241,6 +255,8 @@ def _exclude_and_repair_known_cells(
     known_excluded_cells: frozenset[tuple[int, int]],
     known_bad_cells: frozenset[tuple[int, int]],
     policy: SensorDefectRepairPolicy,
+    excluded_donor_rows: tuple[int, ...] = (),
+    excluded_donor_columns: tuple[int, ...] = (),
 ) -> RepairedSensorFrame:
     result = _empty_frame(values)
     repaired_values = result.values.copy()
@@ -254,10 +270,13 @@ def _exclude_and_repair_known_cells(
         targets = np.zeros(values.shape, dtype=bool)
         for row, column in known_bad_cells:
             targets[row, column] = True
+        donors = ~(targets | repair_mask | (values >= _FULL_SCALE_COUNT))
+        donors[list(excluded_donor_rows), :] = False
+        donors[:, list(excluded_donor_columns)] = False
         filled_values, filled = fill_from_nearest_donors(
             repaired_values,
             targets=targets,
-            donors=~(targets | repair_mask | (values >= _FULL_SCALE_COUNT)),
+            donors=donors,
             radius=policy.median_window // 2,
         )
         repaired_values = filled_values
