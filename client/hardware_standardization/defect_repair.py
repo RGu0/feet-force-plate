@@ -316,8 +316,9 @@ def _finish_frame_repair(
     # Keep the threshold-only directional rule (including full-scale values).
     # A known bad cell can donate only if the clean spatial pass filled it.
     # Do not use provisional medians, unfilled readings, or final line fills.
-    directional_donors = np.where(targets, corrected, static_frame.values)
-    directional_donors[on_detected_line | (targets & ~filled)] = -np.inf
+    support_values = np.where(targets, corrected, static_frame.values)
+    support_values[targets & ~filled] = -np.inf
+    directional_donors = np.where(on_detected_line, -np.inf, support_values)
     threshold = _nonzero_p99(static_frame.values) * policy.line_support_relative_threshold
     values = line_frame.values.copy()
     mask = line_frame.repair_mask.copy()
@@ -334,11 +335,9 @@ def _finish_frame_repair(
             window = directional_donors[row, column - radius : column + radius + 1]
             adjacent = ((row, column - 1), (row, column + 1))
             method = SensorRepairMethod.VERTICAL_LINE_DIRECTIONAL_INTERPOLATION
-        # Keep the missing-value gate and immediate off-line contact support.
-        # An adjacent detected line cannot donate but does not block an outer pair.
+        # Check immediate support before masking line donors, as in the line pass.
         if window is not None and corrected[cell] < threshold and all(
-            on_detected_line[point] or directional_donors[point] >= threshold
-            for point in adjacent
+            support_values[point] >= threshold for point in adjacent
         ):
             interpolated = _robust_directional_interpolation(
                 window, centre=radius, threshold=threshold

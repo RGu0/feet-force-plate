@@ -280,9 +280,9 @@ def test_outer_pair_does_not_bypass_calibration_exclusion() -> None:
 
 
 @pytest.mark.parametrize("transpose", [False, True], ids=["rows", "columns"])
-@pytest.mark.parametrize("window", [3, 5])
+@pytest.mark.parametrize(("window", "support"), [(3, "ok"), (5, "ok"), (5, "low"), (5, "excluded")])
 def test_known_cell_directional_repair_excludes_other_detected_lines(
-    transpose: bool, window: int,
+    transpose: bool, window: int, support: str,
 ) -> None:
     values = np.full((21, 21), 100, dtype=np.uint8)
     values[9, :] = [2] * 11 + [20] * 10
@@ -290,15 +290,16 @@ def test_known_cell_directional_repair_excludes_other_detected_lines(
     values[8, [4, 6]] = 10
     values[10, [4, 6]] = 2
     if window == 5:
-        # Keep the provisional median below threshold in the larger window,
-        # while leaving the outer directional pair at 100.
         values[7, [3, 4, 6, 7]] = values[11, [3, 4, 6, 7]] = 2
     values[9, 5] = 255
+    if support == "low":
+        values[10, 5] = 2
     target = (5, 9) if transpose else (9, 5)
-
+    adjacent = (5, 10) if transpose else (10, 5)
     result = repair_sensor_defects(
         (values.T if transpose else values,),
         known_bad_cells=frozenset({target}),
+        known_excluded_cells=frozenset({adjacent}) if support == "excluded" else frozenset(),
         policy=SensorDefectRepairPolicy(median_window=window),
     )
 
@@ -309,12 +310,12 @@ def test_known_cell_directional_repair_excludes_other_detected_lines(
     )
     assert candidates == ((9, 10),)
     frame = result.frames[0]
-    assert frame.values[target] == (10 if window == 3 else 100)
+    assert frame.values[target] == (10 if window == 3 else 100 if support == "ok" else 2)
     assert frame.repair_mask[target]
     other_cell = (2, 9) if transpose else (9, 2)
     assert frame.values[other_cell] == (60 if window == 3 else 80)
     expected_method = SensorRepairMethod.ISOLATED_SPATIAL_MEDIAN
-    if window == 5:
+    if window == 5 and support == "ok":
         expected_method = (
             SensorRepairMethod.VERTICAL_LINE_DIRECTIONAL_INTERPOLATION if transpose
             else SensorRepairMethod.HORIZONTAL_LINE_DIRECTIONAL_INTERPOLATION
