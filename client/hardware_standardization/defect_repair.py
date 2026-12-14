@@ -107,8 +107,8 @@ def repair_sensor_defects(
     Each incoming frame independently detects a line when a large fraction of an
     interior row (or column) is low while immediate opposite sides are
     supported, and restores those cells by pairwise directional interpolation.
-    At a known bad cell, directional interpolation also excludes detected lines
-    as donors and falls back to the spatial median when no healthy pair remains.
+    At a known bad cell on a detected line, directional interpolation uses
+    eligible pairs outside all detected lines, or falls back to the spatial median.
     The number, adjacency or extent of defects never invalidates a frame
     (RAY-1041 R7); only a mask that does not fit the layout does.
     """
@@ -326,16 +326,23 @@ def _finish_frame_repair(
     for row, column in known_bad_cells:
         cell = (row, column)
         window = None
-        if methods[cell] is SensorRepairMethod.HORIZONTAL_LINE_DIRECTIONAL_INTERPOLATION:
+        # A known point's eligibility comes from the detected line and clean
+        # donor pairs, not from a repair label based on provisional medians.
+        # At a row/column intersection every directional pair is blocked.
+        if row in rows and column not in columns and radius <= row < source.shape[0] - radius:
             window = directional_donors[row - radius : row + radius + 1, column]
-        elif methods[cell] is SensorRepairMethod.VERTICAL_LINE_DIRECTIONAL_INTERPOLATION:
+            method = SensorRepairMethod.HORIZONTAL_LINE_DIRECTIONAL_INTERPOLATION
+        elif column in columns and row not in rows and radius <= column < source.shape[1] - radius:
             window = directional_donors[row, column - radius : column + radius + 1]
+            method = SensorRepairMethod.VERTICAL_LINE_DIRECTIONAL_INTERPOLATION
         if window is not None:
             interpolated = _robust_directional_interpolation(
                 window, centre=radius, threshold=threshold
             )
             if interpolated is not None:
                 values[cell] = interpolated
+                mask[cell] = True
+                methods[cell] = method
                 continue
         values[cell] = corrected[cell]
         mask[cell] = filled[cell]

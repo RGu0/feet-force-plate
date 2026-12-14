@@ -158,7 +158,9 @@ def test_known_cell_directional_repair_uses_corrected_neighbor_median(transpose:
     values = np.full((11, 13), 100, dtype=np.uint8)
     values[4, :] = 2
     values[3, [4, 6]] = 2
-    values[5, 4:7] = [2, 255, 10]
+    # The provisional median falls below the directional threshold unless
+    # the detected line happens to contain the higher value in `varied`.
+    values[5, 4:7] = [2, 255, 6]
     values[6, 4] = 30
     values[4, 5] = 255
     varied = values.copy()
