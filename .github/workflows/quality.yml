@@ -59,6 +59,9 @@ jobs:
           name: pytest-results-${{ matrix.os }}-py${{ matrix.python }}
           path: pytest-results.xml
           if-no-files-found: error
+      - name: Verify mobile contract archive bytes
+        working-directory: scripts
+        run: uv run --locked --extra dev python verify_mobile_contract_archive.py
       - name: Archive mobile contract artifacts
         uses: actions/upload-artifact@v4
         with:
