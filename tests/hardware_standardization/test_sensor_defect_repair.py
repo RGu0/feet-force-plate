@@ -136,6 +136,49 @@ def test_directional_repair_still_takes_precedence_on_a_detected_line() -> None:
     assert frame.methods[target] is SensorRepairMethod.HORIZONTAL_LINE_DIRECTIONAL_INTERPOLATION
 
 
+@pytest.mark.parametrize("transpose", [False, True], ids=["rows", "columns"])
+@pytest.mark.parametrize("window", [3, 5])
+def test_known_cell_directional_repair_excludes_other_detected_lines(
+    transpose: bool, window: int,
+) -> None:
+    values = np.full((21, 21), 100, dtype=np.uint8)
+    values[9, :] = [2] * 11 + [20] * 10
+    values[10, :] = [20] * 11 + [2] * 10
+    values[8, [4, 6]] = 10
+    values[10, [4, 6]] = 2
+    if window == 5:
+        # Keep the provisional median below threshold in the larger window,
+        # while leaving the outer directional pair at 100.
+        values[7, [3, 4, 6, 7]] = values[11, [3, 4, 6, 7]] = 2
+    values[9, 5] = 255
+    target = (5, 9) if transpose else (9, 5)
+
+    result = repair_sensor_defects(
+        (values.T if transpose else values,),
+        known_bad_cells=frozenset({target}),
+        policy=SensorDefectRepairPolicy(median_window=window),
+    )
+
+    assert result.valid
+    candidates = (
+        result.detected_missing_columns_per_frame if transpose
+        else result.detected_missing_rows_per_frame
+    )
+    assert candidates == ((9, 10),)
+    frame = result.frames[0]
+    assert frame.values[target] == (10 if window == 3 else 100)
+    assert frame.repair_mask[target]
+    other_cell = (2, 9) if transpose else (9, 2)
+    assert frame.values[other_cell] == (60 if window == 3 else 80)
+    expected_method = SensorRepairMethod.ISOLATED_SPATIAL_MEDIAN
+    if window == 5:
+        expected_method = (
+            SensorRepairMethod.VERTICAL_LINE_DIRECTIONAL_INTERPOLATION if transpose
+            else SensorRepairMethod.HORIZONTAL_LINE_DIRECTIONAL_INTERPOLATION
+        )
+    assert frame.methods[target] is expected_method
+
+
 def test_single_horizontal_drop_line_uses_pre_interpolation_directional_interpolation() -> None:
     values = np.zeros((13, 17), dtype=np.float64)
     values[3:10, 2:15] = 100.0

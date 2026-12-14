@@ -107,6 +107,8 @@ def repair_sensor_defects(
     Each incoming frame independently detects a line when a large fraction of an
     interior row (or column) is low while immediate opposite sides are
     supported, and restores those cells by pairwise directional interpolation.
+    At a known bad cell, directional interpolation also excludes detected lines
+    as donors and falls back to the spatial median when no healthy pair remains.
     The number, adjacency or extent of defects never invalidates a frame
     (RAY-1041 R7); only a mask that does not fit the layout does.
     """
@@ -247,8 +249,6 @@ def _exclude_and_repair_known_cells(
     known_excluded_cells: frozenset[tuple[int, int]],
     known_bad_cells: frozenset[tuple[int, int]],
     policy: SensorDefectRepairPolicy,
-    excluded_donor_rows: tuple[int, ...] = (),
-    excluded_donor_columns: tuple[int, ...] = (),
 ) -> RepairedSensorFrame:
     result = _empty_frame(values)
     repaired_values = result.values.copy()
@@ -259,12 +259,7 @@ def _exclude_and_repair_known_cells(
         repair_mask[row, column] = True
         methods[row, column] = SensorRepairMethod.EXCLUDED_KNOWN_BAD_CELL
     if known_bad_cells:
-        targets = np.zeros(values.shape, dtype=bool)
-        for row, column in known_bad_cells:
-            targets[row, column] = True
-        donors = ~(targets | repair_mask | (values >= _FULL_SCALE_COUNT))
-        donors[list(excluded_donor_rows), :] = False
-        donors[:, list(excluded_donor_columns)] = False
+        targets, donors = _known_cell_masks(values, known_bad_cells, known_excluded_cells)
         filled_values, filled = fill_from_nearest_donors(
             repaired_values,
             targets=targets,
@@ -278,6 +273,20 @@ def _exclude_and_repair_known_cells(
     repair_mask.setflags(write=False)
     methods.setflags(write=False)
     return RepairedSensorFrame(repaired_values, repair_mask, methods)
+
+
+def _known_cell_masks(
+    source: NDArray[np.float64],
+    known_bad_cells: frozenset[tuple[int, int]],
+    known_excluded_cells: frozenset[tuple[int, int]],
+) -> tuple[NDArray[np.bool_], NDArray[np.bool_]]:
+    targets = np.zeros(source.shape, dtype=bool)
+    for cell in known_bad_cells:
+        targets[cell] = True
+    donors = ~(targets | (source >= _FULL_SCALE_COUNT))
+    for cell in known_excluded_cells:
+        donors[cell] = False
+    return targets, donors
 
 
 def _finish_frame_repair(
@@ -296,26 +305,37 @@ def _finish_frame_repair(
     if not known_bad_cells or not (rows or columns):
         return line_frame
 
-    corrected = _exclude_and_repair_known_cells(
-        source,
-        known_excluded_cells=known_excluded_cells,
-        known_bad_cells=known_bad_cells,
-        policy=policy,
-        excluded_donor_rows=rows,
-        excluded_donor_columns=columns,
+    targets, donors = _known_cell_masks(source, known_bad_cells, known_excluded_cells)
+    donors[list(rows), :] = False
+    donors[:, list(columns)] = False
+    radius = policy.median_window // 2
+    corrected, filled = fill_from_nearest_donors(
+        source, targets=targets, donors=donors, radius=radius
     )
+    # Use raw healthy samples for known cells, never provisional or line-filled
+    # values. A blocked directional pair cannot meet the original threshold.
+    directional_donors = np.where(donors, source, -np.inf)
+    threshold = _nonzero_p99(static_frame.values) * policy.line_support_relative_threshold
     values = line_frame.values.copy()
     mask = line_frame.repair_mask.copy()
     methods = line_frame.methods.copy()
-    for cell in known_bad_cells:
-        if methods[cell] in (
-            SensorRepairMethod.HORIZONTAL_LINE_DIRECTIONAL_INTERPOLATION,
-            SensorRepairMethod.VERTICAL_LINE_DIRECTIONAL_INTERPOLATION,
-        ):
-            continue  # Keep the existing precedence at cells repaired by both passes.
-        values[cell] = corrected.values[cell]
-        mask[cell] = corrected.repair_mask[cell]
-        methods[cell] = corrected.methods[cell]
+    for row, column in known_bad_cells:
+        cell = (row, column)
+        window = None
+        if methods[cell] is SensorRepairMethod.HORIZONTAL_LINE_DIRECTIONAL_INTERPOLATION:
+            window = directional_donors[row - radius : row + radius + 1, column]
+        elif methods[cell] is SensorRepairMethod.VERTICAL_LINE_DIRECTIONAL_INTERPOLATION:
+            window = directional_donors[row, column - radius : column + radius + 1]
+        if window is not None:
+            interpolated = _robust_directional_interpolation(
+                window, centre=radius, threshold=threshold
+            )
+            if interpolated is not None:
+                values[cell] = interpolated
+                continue
+        values[cell] = corrected[cell]
+        mask[cell] = filled[cell]
+        methods[cell] = SensorRepairMethod.ISOLATED_SPATIAL_MEDIAN if filled[cell] else None
     values.setflags(write=False)
     mask.setflags(write=False)
     methods.setflags(write=False)
