@@ -153,6 +153,38 @@ def test_directional_repair_keeps_full_scale_donor_off_detected_line() -> None:
     assert frame.methods[target] is SensorRepairMethod.HORIZONTAL_LINE_DIRECTIONAL_INTERPOLATION
 
 
+@pytest.mark.parametrize("transpose", [False, True], ids=["row", "column"])
+def test_known_cell_directional_repair_uses_corrected_neighbor_median(transpose: bool) -> None:
+    values = np.full((11, 13), 100, dtype=np.uint8)
+    values[4, :] = 2
+    values[3, [4, 6]] = 2
+    values[5, 4:7] = [2, 255, 10]
+    values[6, 4] = 30
+    values[4, 5] = 255
+    varied = values.copy()
+    varied[4, 6] = 100
+    matrices = (values.T, varied.T) if transpose else (values, varied)
+    target = (5, 4) if transpose else (4, 5)
+    neighbor = (5, 5)
+
+    result = repair_sensor_defects(matrices, known_bad_cells=frozenset({target, neighbor}))
+
+    assert result.valid
+    candidates = (
+        result.detected_missing_columns_per_frame if transpose
+        else result.detected_missing_rows_per_frame
+    )
+    assert candidates == ((4,), (4,))
+    method = (
+        SensorRepairMethod.VERTICAL_LINE_DIRECTIONAL_INTERPOLATION if transpose
+        else SensorRepairMethod.HORIZONTAL_LINE_DIRECTIONAL_INTERPOLATION
+    )
+    for frame in result.frames:
+        assert frame.values[neighbor] == 30
+        assert frame.values[target] == 65  # (100 + the corrected median of 30) / 2.
+        assert frame.methods[target] is method
+
+
 @pytest.mark.parametrize("transpose", [False, True], ids=["rows", "columns"])
 @pytest.mark.parametrize("window", [3, 5])
 def test_known_cell_directional_repair_excludes_other_detected_lines(
