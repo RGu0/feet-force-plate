@@ -315,10 +315,10 @@ def _finish_frame_repair(
         source, targets=targets, donors=donors, radius=radius
     )
     # Keep the threshold-only directional rule (including full-scale values).
-    # For known bad cells use the clean spatial pass, not provisional medians
-    # that may have borrowed from a detected line. Do not chain final fills.
+    # A known bad cell can donate only if the clean spatial pass filled it.
+    # Do not use provisional medians, unfilled readings, or final line fills.
     directional_donors = np.where(targets, corrected, static_frame.values)
-    directional_donors[on_detected_line] = -np.inf
+    directional_donors[on_detected_line | (targets & ~filled)] = -np.inf
     threshold = _nonzero_p99(static_frame.values) * policy.line_support_relative_threshold
     values = line_frame.values.copy()
     mask = line_frame.repair_mask.copy()

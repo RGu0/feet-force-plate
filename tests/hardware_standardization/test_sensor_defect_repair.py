@@ -185,6 +185,47 @@ def test_known_cell_directional_repair_uses_corrected_neighbor_median(transpose:
         assert frame.methods[target] is method
 
 
+@pytest.mark.parametrize("raw_neighbor", [200, 255])
+def test_unfilled_known_neighbor_cannot_supply_the_only_directional_pair(raw_neighbor: int) -> None:
+    values = np.full((11, 25), 255, dtype=np.uint8)
+    values[[4, 6], :] = 2
+    values[6, 4:7] = 100
+    target, neighbor = (4, 5), (5, 5)
+    values[target], values[neighbor] = 7, raw_neighbor
+
+    result = repair_sensor_defects((values,), known_bad_cells=frozenset({target, neighbor}))
+
+    assert result.valid
+    assert result.detected_missing_rows_per_frame == ((4, 6),)
+    frame = result.frames[0]
+    for cell in (target, neighbor):
+        assert frame.values[cell] == values[cell]
+        assert not frame.repair_mask[cell]
+        assert frame.methods[cell] is None
+
+
+def test_unfilled_known_neighbor_does_not_bias_another_directional_pair() -> None:
+    values = np.full((11, 13), 255, dtype=np.uint8)
+    values[4, :] = 2
+    target, neighbor = (4, 5), (6, 5)
+    values[target], values[neighbor] = 255, 40
+
+    result = repair_sensor_defects(
+        (values,),
+        known_bad_cells=frozenset({target, neighbor}),
+        policy=SensorDefectRepairPolicy(median_window=5),
+    )
+
+    assert result.valid
+    assert result.detected_missing_rows_per_frame == ((4,),)
+    frame = result.frames[0]
+    assert frame.values[target] == 255
+    assert frame.methods[target] is SensorRepairMethod.HORIZONTAL_LINE_DIRECTIONAL_INTERPOLATION
+    assert frame.values[neighbor] == 40
+    assert not frame.repair_mask[neighbor]
+    assert frame.methods[neighbor] is None
+
+
 @pytest.mark.parametrize("transpose", [False, True], ids=["rows", "columns"])
 @pytest.mark.parametrize("window", [3, 5])
 def test_known_cell_directional_repair_excludes_other_detected_lines(
