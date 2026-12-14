@@ -142,22 +142,14 @@ def repair_sensor_defects(
         _line_candidates(frame.values, axis=1, policy=policy)
         for frame in static_frames
     )
-    # Recompute from the original counts, not from the provisional medians
-    # or interpolated line values. Only frames with both kinds of defect need it.
     repaired_frames = tuple(
-        _repair_detected_lines(
-            _exclude_and_repair_known_cells(
-                matrix,
-                known_excluded_cells=known_excluded_cells,
-                known_bad_cells=known_bad_cells,
-                policy=policy,
-                excluded_donor_rows=rows,
-                excluded_donor_columns=columns,
-            )
-            if known_bad_cells and (rows or columns)
-            else frame,
+        _finish_frame_repair(
+            matrix,
+            frame,
             rows=rows,
             columns=columns,
+            known_excluded_cells=known_excluded_cells,
+            known_bad_cells=known_bad_cells,
             policy=policy,
         )
         for matrix, frame, rows, columns in zip(
@@ -286,6 +278,48 @@ def _exclude_and_repair_known_cells(
     repair_mask.setflags(write=False)
     methods.setflags(write=False)
     return RepairedSensorFrame(repaired_values, repair_mask, methods)
+
+
+def _finish_frame_repair(
+    source: NDArray[np.float64],
+    static_frame: RepairedSensorFrame,
+    *,
+    rows: tuple[int, ...],
+    columns: tuple[int, ...],
+    known_excluded_cells: frozenset[tuple[int, int]],
+    known_bad_cells: frozenset[tuple[int, int]],
+    policy: SensorDefectRepairPolicy,
+) -> RepairedSensorFrame:
+    # Keep the entire directional pass on its original inputs. In particular,
+    # updated known-cell medians must not change whether a line is repairable.
+    line_frame = _repair_detected_lines(static_frame, rows=rows, columns=columns, policy=policy)
+    if not known_bad_cells or not (rows or columns):
+        return line_frame
+
+    corrected = _exclude_and_repair_known_cells(
+        source,
+        known_excluded_cells=known_excluded_cells,
+        known_bad_cells=known_bad_cells,
+        policy=policy,
+        excluded_donor_rows=rows,
+        excluded_donor_columns=columns,
+    )
+    values = line_frame.values.copy()
+    mask = line_frame.repair_mask.copy()
+    methods = line_frame.methods.copy()
+    for cell in known_bad_cells:
+        if methods[cell] in (
+            SensorRepairMethod.HORIZONTAL_LINE_DIRECTIONAL_INTERPOLATION,
+            SensorRepairMethod.VERTICAL_LINE_DIRECTIONAL_INTERPOLATION,
+        ):
+            continue  # Keep the existing precedence at cells repaired by both passes.
+        values[cell] = corrected.values[cell]
+        mask[cell] = corrected.repair_mask[cell]
+        methods[cell] = corrected.methods[cell]
+    values.setflags(write=False)
+    mask.setflags(write=False)
+    methods.setflags(write=False)
+    return RepairedSensorFrame(values, mask, methods)
 
 
 def _persistent_line_indices(

@@ -73,16 +73,67 @@ def test_detected_low_line_is_not_a_donor_for_adjacent_known_bad_cell(
 def test_known_bad_cell_keeps_raw_count_when_only_donors_are_on_detected_line() -> None:
     values = np.full((11, 13), 255, dtype=np.uint8)
     values[4, :] = 2
+    values[4, [4, 6]] = 100
     target = (5, 5)
     values[target] = 7
+
+    result = repair_sensor_defects(
+        (values,),
+        known_bad_cells=frozenset({target}),
+        known_excluded_cells=frozenset((3, column) for column in (0, 1, 2, 4, 6)),
+    )
+
+    assert result.valid
+    assert result.detected_missing_rows_per_frame == ((4,),)
+    frame = result.frames[0]
+    assert frame.values[target] == values[target] == 7
+    assert not frame.repair_mask[target]
+    assert frame.methods[target] is None
+    # The original line pass has exactly eight supported positions, including
+    # the one supported by the provisional median of 100 at the target.
+    np.testing.assert_array_equal(np.flatnonzero(frame.repair_mask[4]), [3, 5, 7, 8, 9, 10, 11, 12])
+    assert frame.values[4, 5] == 177.5
+
+
+def test_corrected_known_bad_cell_does_not_change_line_missing_ratio() -> None:
+    values = np.full((11, 13), 100, dtype=np.uint8)
+    values[4, :] = 2
+    values[4, [5, 12]] = 100
+    values[5, 0] = 0
+    values[5, 4:7] = [10, 255, 10]
+    values[6, 4:7] = [0, 10, 0]
+    target = (5, 5)
 
     result = repair_sensor_defects((values,), known_bad_cells=frozenset({target}))
 
     assert result.valid
     assert result.detected_missing_rows_per_frame == ((4,),)
-    assert result.frames[0].values[target] == values[target] == 7
-    assert not result.frames[0].repair_mask[target]
-    assert result.frames[0].methods[target] is None
+    frame = result.frames[0]
+    assert frame.values[target] == 10
+    assert frame.methods[target] is SensorRepairMethod.ISOLATED_SPATIAL_MEDIAN
+    # With the provisional median of 6, 10 of 11 supported positions are
+    # missing. Rechecking with 10 would lower that ratio below the threshold.
+    repaired_columns = np.flatnonzero(frame.repair_mask[4])
+    np.testing.assert_array_equal(repaired_columns, [1, 2, 3, 4, 6, 7, 8, 9, 10, 11])
+    np.testing.assert_array_equal(
+        frame.values[4, repaired_columns], [100, 100, 100, 55, 55, 100, 100, 100, 100, 100]
+    )
+
+
+def test_directional_repair_still_takes_precedence_on_a_detected_line() -> None:
+    values = np.full((11, 13), 100, dtype=np.uint8)
+    values[4, :] = 2
+    values[3:6, 4:7:2] = 2
+    target = (4, 5)
+    values[target] = 255
+
+    result = repair_sensor_defects((values,), known_bad_cells=frozenset({target}))
+
+    assert result.valid
+    assert result.detected_missing_rows_per_frame == ((4,),)
+    frame = result.frames[0]
+    assert frame.values[target] == 100
+    assert frame.methods[target] is SensorRepairMethod.HORIZONTAL_LINE_DIRECTIONAL_INTERPOLATION
 
 
 def test_single_horizontal_drop_line_uses_pre_interpolation_directional_interpolation() -> None:
