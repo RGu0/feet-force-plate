@@ -305,16 +305,19 @@ def _finish_frame_repair(
     if not known_bad_cells or not (rows or columns):
         return line_frame
 
+    on_detected_line = np.zeros(source.shape, dtype=bool)
+    on_detected_line[list(rows), :] = True
+    on_detected_line[:, list(columns)] = True
     targets, donors = _known_cell_masks(source, known_bad_cells, known_excluded_cells)
-    donors[list(rows), :] = False
-    donors[:, list(columns)] = False
+    donors &= ~on_detected_line
     radius = policy.median_window // 2
     corrected, filled = fill_from_nearest_donors(
         source, targets=targets, donors=donors, radius=radius
     )
-    # Use raw healthy samples for known cells, never provisional or line-filled
-    # values. A blocked directional pair cannot meet the original threshold.
-    directional_donors = np.where(donors, source, -np.inf)
+    # The directional pass only writes on detected lines. Off those lines its
+    # inputs are still the static frame, with the original threshold-only donor
+    # rule (including full-scale values). Mask only detected lines here.
+    directional_donors = np.where(on_detected_line, -np.inf, static_frame.values)
     threshold = _nonzero_p99(static_frame.values) * policy.line_support_relative_threshold
     values = line_frame.values.copy()
     mask = line_frame.repair_mask.copy()

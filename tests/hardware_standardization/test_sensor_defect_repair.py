@@ -136,6 +136,23 @@ def test_directional_repair_still_takes_precedence_on_a_detected_line() -> None:
     assert frame.methods[target] is SensorRepairMethod.HORIZONTAL_LINE_DIRECTIONAL_INTERPOLATION
 
 
+def test_directional_repair_keeps_full_scale_donor_off_detected_line() -> None:
+    values = np.full((11, 13), 100, dtype=np.uint8)
+    values[4, :] = 2
+    values[np.ix_([3, 5], [4, 6])] = 2
+    target = (4, 5)
+    values[target] = values[3, 5] = 255
+
+    result = repair_sensor_defects((values,), known_bad_cells=frozenset({target}))
+
+    assert result.valid
+    assert result.detected_missing_rows_per_frame == ((4,),)
+    frame = result.frames[0]
+    assert frame.values[target] == 177.5
+    assert frame.repair_mask[target]
+    assert frame.methods[target] is SensorRepairMethod.HORIZONTAL_LINE_DIRECTIONAL_INTERPOLATION
+
+
 @pytest.mark.parametrize("transpose", [False, True], ids=["rows", "columns"])
 @pytest.mark.parametrize("window", [3, 5])
 def test_known_cell_directional_repair_excludes_other_detected_lines(
