@@ -154,6 +154,29 @@ def test_directional_repair_keeps_full_scale_donor_off_detected_line() -> None:
 
 
 @pytest.mark.parametrize("transpose", [False, True], ids=["row", "column"])
+def test_known_cell_above_missing_threshold_keeps_spatial_median(transpose: bool) -> None:
+    values = np.full((11, 25), 100, dtype=np.uint8)
+    values[4, :] = 2
+    values[4, 4:7] = 255
+    values[3, 5] = 200
+    matrix = values.T if transpose else values
+    target = (5, 4) if transpose else (4, 5)
+
+    result = repair_sensor_defects((matrix,), known_bad_cells=frozenset({target}))
+
+    assert result.valid
+    candidates = (
+        result.detected_missing_columns_per_frame if transpose
+        else result.detected_missing_rows_per_frame
+    )
+    assert candidates == ((4,),)
+    frame = result.frames[0]
+    assert frame.values[target] == 100  # Keep the median, not the directional estimate of 150.
+    assert frame.repair_mask[target]
+    assert frame.methods[target] is SensorRepairMethod.ISOLATED_SPATIAL_MEDIAN
+
+
+@pytest.mark.parametrize("transpose", [False, True], ids=["row", "column"])
 def test_known_cell_directional_repair_uses_corrected_neighbor_median(transpose: bool) -> None:
     values = np.full((11, 13), 100, dtype=np.uint8)
     values[4, :] = 2
@@ -210,7 +233,7 @@ def test_unfilled_known_neighbor_does_not_bias_another_directional_pair() -> Non
     values = np.full((11, 13), 255, dtype=np.uint8)
     values[4, :] = 2
     target, neighbor = (4, 5), (6, 5)
-    values[target], values[neighbor] = 255, 40
+    values[target], values[neighbor] = 7, 40
 
     result = repair_sensor_defects(
         (values,),

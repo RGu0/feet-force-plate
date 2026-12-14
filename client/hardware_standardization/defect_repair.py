@@ -107,8 +107,8 @@ def repair_sensor_defects(
     Each incoming frame independently detects a line when a large fraction of an
     interior row (or column) is low while immediate opposite sides are
     supported, and restores those cells by pairwise directional interpolation.
-    At a known bad cell on a detected line, directional interpolation uses
-    eligible pairs outside all detected lines, or falls back to the spatial median.
+    At a known bad cell on a detected line, a below-threshold reading after
+    the spatial pass may be interpolated using pairs outside all detected lines.
     The number, adjacency or extent of defects never invalidates a frame
     (RAY-1041 R7); only a mask that does not fit the layout does.
     """
@@ -335,7 +335,9 @@ def _finish_frame_repair(
         elif column in columns and row not in rows and radius <= column < source.shape[1] - radius:
             window = directional_donors[row, column - radius : column + radius + 1]
             method = SensorRepairMethod.VERTICAL_LINE_DIRECTIONAL_INTERPOLATION
-        if window is not None:
+        # Keep the missing-value gate, but apply it to the clean spatial
+        # result (or the original reading if no spatial donor was available).
+        if window is not None and corrected[cell] < threshold:
             interpolated = _robust_directional_interpolation(
                 window, centre=radius, threshold=threshold
             )
