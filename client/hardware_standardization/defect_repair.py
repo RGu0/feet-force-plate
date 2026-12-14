@@ -300,7 +300,10 @@ def _finish_frame_repair(
     policy: SensorDefectRepairPolicy,
 ) -> RepairedSensorFrame:
     # Preserve the legacy line pass for other cells.
-    line_frame = _repair_detected_lines(static_frame, rows=rows, columns=columns, policy=policy)
+    confirmed: tuple[set[int], set[int]] = (set(), set())
+    line_frame = _repair_detected_lines(
+        static_frame, rows=rows, columns=columns, policy=policy, confirmed=confirmed
+    )
     if not known_bad_cells or not (rows or columns):
         return line_frame
 
@@ -327,11 +330,11 @@ def _finish_frame_repair(
         cell = (row, column)
         window = None
         # At a row/column intersection all directional pairs are blocked.
-        if row in rows and column not in columns and radius <= row < source.shape[0] - radius:
+        if row in confirmed[0] and column not in columns:
             window = directional_donors[row - radius : row + radius + 1, column]
             adjacent = ((row - 1, column), (row + 1, column))
             method = SensorRepairMethod.HORIZONTAL_LINE_DIRECTIONAL_INTERPOLATION
-        elif column in columns and row not in rows and radius <= column < source.shape[1] - radius:
+        elif column in confirmed[1] and row not in rows:
             window = directional_donors[row, column - radius : column + radius + 1]
             adjacent = ((row, column - 1), (row, column + 1))
             method = SensorRepairMethod.VERTICAL_LINE_DIRECTIONAL_INTERPOLATION
@@ -406,6 +409,7 @@ def _repair_detected_lines(
     rows: tuple[int, ...],
     columns: tuple[int, ...],
     policy: SensorDefectRepairPolicy,
+    confirmed: tuple[set[int], set[int]],
 ) -> RepairedSensorFrame:
     values = frame.values.copy()
     mask = frame.repair_mask.copy()
@@ -421,6 +425,7 @@ def _repair_detected_lines(
         missing = supported & (values[row] < threshold)
         if not _is_current_line_defect(supported, missing, policy):
             continue
+        confirmed[0].add(row)
         for column in np.flatnonzero(missing):
             interpolated = _robust_directional_interpolation(
                 values[row - radius : row + radius + 1, column],
@@ -441,6 +446,7 @@ def _repair_detected_lines(
         missing = supported & (values[:, column] < threshold)
         if not _is_current_line_defect(supported, missing, policy):
             continue
+        confirmed[1].add(column)
         for row in np.flatnonzero(missing):
             interpolated = _robust_directional_interpolation(
                 values[row, column - radius : column + radius + 1],

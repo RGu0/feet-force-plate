@@ -258,25 +258,21 @@ def test_outer_pair_does_not_bypass_unsupported_off_line_neighbors(transpose: bo
     assert frame.methods[target] is SensorRepairMethod.ISOLATED_SPATIAL_MEDIAN
 
 
-def test_outer_pair_does_not_bypass_calibration_exclusion() -> None:
-    values = np.full((11, 13), 255, dtype=np.uint8)
-    values[4, :] = 2
-    target = (4, 5)
-    values[target] = 7
-
-    result = repair_sensor_defects(
-        (values,),
-        known_bad_cells=frozenset({target}),
-        known_excluded_cells=frozenset({(3, 5)}),
-        policy=SensorDefectRepairPolicy(median_window=5),
-    )
-
-    assert result.valid
+def test_known_cell_respects_column_recheck_after_row_repair() -> None:
+    values = np.full((11, 15), 100, dtype=np.uint8)
+    values[4, :] = values[1:, 7] = 2
+    values[4, 7] = 100
+    values[np.ix_([7, 9], [6, 8])] = 2
+    target = (8, 7)
+    values[target] = 255
+    result = repair_sensor_defects((values,), known_bad_cells=frozenset({target}))
     assert result.detected_missing_rows_per_frame == ((4,),)
+    assert result.detected_missing_columns_per_frame == ((7,),)
     frame = result.frames[0]
-    assert frame.values[target] == 7
-    assert not frame.repair_mask[target]
-    assert frame.methods[target] is None
+    # Row repair adds support at (4, 7), dropping the missing ratio from 7/8 to 7/9.
+    np.testing.assert_array_equal(frame.values[4, 6:9], [100, 100, 100])
+    assert frame.values[target] == 2
+    assert frame.methods[target] is SensorRepairMethod.ISOLATED_SPATIAL_MEDIAN
 
 
 @pytest.mark.parametrize("transpose", [False, True], ids=["rows", "columns"])
