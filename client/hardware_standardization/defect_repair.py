@@ -299,8 +299,7 @@ def _finish_frame_repair(
     known_bad_cells: frozenset[tuple[int, int]],
     policy: SensorDefectRepairPolicy,
 ) -> RepairedSensorFrame:
-    # Keep the entire directional pass on its original inputs. In particular,
-    # updated known-cell medians must not change whether a line is repairable.
+    # Preserve the legacy line pass for other cells.
     line_frame = _repair_detected_lines(static_frame, rows=rows, columns=columns, policy=policy)
     if not known_bad_cells or not (rows or columns):
         return line_frame
@@ -326,18 +325,21 @@ def _finish_frame_repair(
     for row, column in known_bad_cells:
         cell = (row, column)
         window = None
-        # A known point's eligibility comes from the detected line and clean
-        # donor pairs, not from a repair label based on provisional medians.
-        # At a row/column intersection every directional pair is blocked.
+        # At a row/column intersection all directional pairs are blocked.
         if row in rows and column not in columns and radius <= row < source.shape[0] - radius:
             window = directional_donors[row - radius : row + radius + 1, column]
+            adjacent = ((row - 1, column), (row + 1, column))
             method = SensorRepairMethod.HORIZONTAL_LINE_DIRECTIONAL_INTERPOLATION
         elif column in columns and row not in rows and radius <= column < source.shape[1] - radius:
             window = directional_donors[row, column - radius : column + radius + 1]
+            adjacent = ((row, column - 1), (row, column + 1))
             method = SensorRepairMethod.VERTICAL_LINE_DIRECTIONAL_INTERPOLATION
-        # Keep the missing-value gate, but apply it to the clean spatial
-        # result (or the original reading if no spatial donor was available).
-        if window is not None and corrected[cell] < threshold:
+        # Keep the missing-value gate and immediate off-line contact support.
+        # An adjacent detected line cannot donate but does not block an outer pair.
+        if window is not None and corrected[cell] < threshold and all(
+            on_detected_line[point] or directional_donors[point] >= threshold
+            for point in adjacent
+        ):
             interpolated = _robust_directional_interpolation(
                 window, centre=radius, threshold=threshold
             )

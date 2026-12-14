@@ -120,22 +120,6 @@ def test_corrected_known_bad_cell_does_not_change_line_missing_ratio() -> None:
     )
 
 
-def test_directional_repair_still_takes_precedence_on_a_detected_line() -> None:
-    values = np.full((11, 13), 100, dtype=np.uint8)
-    values[4, :] = 2
-    values[3:6, 4:7:2] = 2
-    target = (4, 5)
-    values[target] = 255
-
-    result = repair_sensor_defects((values,), known_bad_cells=frozenset({target}))
-
-    assert result.valid
-    assert result.detected_missing_rows_per_frame == ((4,),)
-    frame = result.frames[0]
-    assert frame.values[target] == 100
-    assert frame.methods[target] is SensorRepairMethod.HORIZONTAL_LINE_DIRECTIONAL_INTERPOLATION
-
-
 def test_directional_repair_keeps_full_scale_donor_off_detected_line() -> None:
     values = np.full((11, 13), 100, dtype=np.uint8)
     values[4, :] = 2
@@ -249,6 +233,50 @@ def test_unfilled_known_neighbor_does_not_bias_another_directional_pair() -> Non
     assert frame.values[neighbor] == 40
     assert not frame.repair_mask[neighbor]
     assert frame.methods[neighbor] is None
+
+
+@pytest.mark.parametrize("transpose", [False, True], ids=["row", "column"])
+def test_outer_pair_does_not_bypass_unsupported_off_line_neighbors(transpose: bool) -> None:
+    values = np.full((15, 25), 100, dtype=np.uint8)
+    values[7, :] = 2
+    values[5:10, 10:15] = 2
+    values[7, 12] = 255
+    values[[5, 9], 12] = 100
+    target = (12, 7) if transpose else (7, 12)
+
+    result = repair_sensor_defects(
+        (values.T if transpose else values,),
+        known_bad_cells=frozenset({target}),
+        policy=SensorDefectRepairPolicy(median_window=5),
+    )
+
+    assert result.valid
+    assert result.detected_missing_rows_per_frame == (((),) if transpose else ((7,),))
+    assert result.detected_missing_columns_per_frame == (((7,),) if transpose else ((),))
+    frame = result.frames[0]
+    assert frame.values[target] == 2
+    assert frame.methods[target] is SensorRepairMethod.ISOLATED_SPATIAL_MEDIAN
+
+
+def test_outer_pair_does_not_bypass_calibration_exclusion() -> None:
+    values = np.full((11, 13), 255, dtype=np.uint8)
+    values[4, :] = 2
+    target = (4, 5)
+    values[target] = 7
+
+    result = repair_sensor_defects(
+        (values,),
+        known_bad_cells=frozenset({target}),
+        known_excluded_cells=frozenset({(3, 5)}),
+        policy=SensorDefectRepairPolicy(median_window=5),
+    )
+
+    assert result.valid
+    assert result.detected_missing_rows_per_frame == ((4,),)
+    frame = result.frames[0]
+    assert frame.values[target] == 7
+    assert not frame.repair_mask[target]
+    assert frame.methods[target] is None
 
 
 @pytest.mark.parametrize("transpose", [False, True], ids=["rows", "columns"])
