@@ -23,6 +23,14 @@ class RollbackClassification(StrEnum):
     RESTORED_VERIFIED = "restored_verified"
 
 
+class DispositionRole(StrEnum):
+    ON_SITE_OPERATOR = "on_site_operator"
+
+
+class DispositionHint(StrEnum):
+    CONFIRM_REUPLOAD = "confirm_reupload"
+
+
 @dataclass(frozen=True, slots=True)
 class BlockedUploadRecord:
     """Queue metadata only; no credential, frame data, or mutable store handle."""
@@ -58,6 +66,26 @@ class VerifiedRollbackBlock:
     attempt_count: int
 
 
+@dataclass(frozen=True, slots=True)
+class ExistingUploadChecks:
+    """Current identity and authorization results for the same queue snapshot.
+
+    Only pass positive results from existing checks for this record and actor.
+    This module does not perform those checks or consume credentials.
+    """
+
+    record: BlockedUploadRecord
+    identity_matches: bool
+    authorized: bool
+
+
+@dataclass(frozen=True, slots=True)
+class BlockedUploadDisposition:
+    classification: RollbackClassification
+    responsible_role: DispositionRole | None = None
+    hint: DispositionHint | None = None
+
+
 def classify_blocked_upload(
     record: BlockedUploadRecord,
     *,
@@ -84,3 +112,26 @@ def classify_blocked_upload(
     ):
         return RollbackClassification.RESTORED_VERIFIED
     return RollbackClassification.CAUSE_UNKNOWN
+
+
+def assess_blocked_upload(
+    record: BlockedUploadRecord,
+    *,
+    incident: RollbackIncident,
+    evidence: VerifiedRollbackBlock | None = None,
+    checks: ExistingUploadChecks | None = None,
+) -> BlockedUploadDisposition:
+    """Return display guidance only, never permission to retry or upload."""
+
+    classification = classify_blocked_upload(record, incident=incident, evidence=evidence)
+    if (
+        classification is RollbackClassification.RESTORED_VERIFIED
+        and checks is not None
+        and checks.record == record
+        and checks.identity_matches is True
+        and checks.authorized is True
+    ):
+        return BlockedUploadDisposition(
+            classification, DispositionRole.ON_SITE_OPERATOR, DispositionHint.CONFIRM_REUPLOAD,
+        )
+    return BlockedUploadDisposition(classification)

@@ -13,11 +13,16 @@ from client.spool.operation_queue import QUEUE_KIND
 from client.spool.segments import ImmutableSegmentWriter
 from client.spool.state_store import SensitiveBlobCodec, StateStore, ValidSegmentRecord
 from client.sync.blocked_upload_disposition import (
+    BlockedUploadDisposition,
     BlockedUploadRecord,
     ContractCompatibility,
+    DispositionHint,
+    DispositionRole,
+    ExistingUploadChecks,
     RollbackClassification,
     RollbackIncident,
     VerifiedRollbackBlock,
+    assess_blocked_upload,
     classify_blocked_upload,
 )
 
@@ -93,9 +98,44 @@ def test_evidence_must_match_incident_and_exact_queue_attempt(
     ],
 )
 def test_unrelated_records_stay_out_of_scope(record, incident, verified_block, changes):
-    assert classify_blocked_upload(
-        replace(record, **changes), incident=incident, evidence=verified_block,
-    ) is RollbackClassification.UNRELATED
+    unrelated = replace(record, **changes)
+    assert assess_blocked_upload(
+        unrelated, incident=incident, evidence=verified_block,
+        checks=ExistingUploadChecks(unrelated, identity_matches=True, authorized=True),
+    ) == BlockedUploadDisposition(RollbackClassification.UNRELATED)
+
+
+@pytest.mark.parametrize(
+    ("compatibility", "verified", "expected"),
+    [
+        (ContractCompatibility.INCOMPATIBLE, True, RollbackClassification.STILL_INCOMPATIBLE),
+        (ContractCompatibility.UNKNOWN, True, RollbackClassification.CAUSE_UNKNOWN),
+        (ContractCompatibility.RESTORED, False, RollbackClassification.CAUSE_UNKNOWN),
+    ],
+)
+def test_positive_checks_cannot_override_missing_recovery_or_cause(
+    record, incident, verified_block, compatibility, verified, expected,
+):
+    assert assess_blocked_upload(
+        record, incident=replace(incident, compatibility=compatibility),
+        evidence=verified_block if verified else None,
+        checks=ExistingUploadChecks(record, identity_matches=True, authorized=True),
+    ) == BlockedUploadDisposition(expected)
+
+
+@pytest.mark.parametrize("denial", ["missing", "identity", "authorization", "other_record"])
+def test_recovered_and_verified_still_requires_existing_checks(record, incident, verified_block, denial):
+    checks = {
+        "missing": None,
+        "identity": ExistingUploadChecks(record, identity_matches=False, authorized=True),
+        "authorization": ExistingUploadChecks(record, identity_matches=True, authorized=False),
+        "other_record": ExistingUploadChecks(
+            replace(record, session_id=str(uuid4())), identity_matches=True, authorized=True,
+        ),
+    }[denial]
+    assert assess_blocked_upload(
+        record, incident=incident, evidence=verified_block, checks=checks,
+    ) == BlockedUploadDisposition(RollbackClassification.RESTORED_VERIFIED)
 
 
 class _SyntheticKeys:
@@ -148,7 +188,7 @@ def _queue_snapshot(database):
         ).fetchall()
 
 
-def test_classification_preserves_synthetic_queue_and_original_frames(blocked_capture, incident):
+def test_disposition_preserves_synthetic_queue_and_original_frames(blocked_capture, incident):
     database, segment, expected_session_id, expected_validity = blocked_capture
     before = _queue_snapshot(database)
     [(session_id, validity, operation_id, kind, state, attempt_count, error, *_)] = before
@@ -161,11 +201,18 @@ def test_classification_preserves_synthetic_queue_and_original_frames(blocked_ca
         attempt_count, ValidityStatus(validity),
     )
     verified = VerifiedRollbackBlock(incident.incident_id, record.operation_id, session_id, attempt_count)
+    checks = ExistingUploadChecks(record, identity_matches=True, authorized=True)
     for _ in range(2):
         # Even with compatibility restored, this persisted generic error is no proof.
-        assert classify_blocked_upload(record, incident=incident) is RollbackClassification.CAUSE_UNKNOWN
-        assert classify_blocked_upload(
-            record, incident=incident, evidence=verified,
-        ) is RollbackClassification.RESTORED_VERIFIED
+        assert assess_blocked_upload(record, incident=incident, checks=checks) == (
+            BlockedUploadDisposition(RollbackClassification.CAUSE_UNKNOWN)
+        )
+        assert assess_blocked_upload(
+            record, incident=incident, evidence=verified, checks=checks,
+        ) == BlockedUploadDisposition(
+            RollbackClassification.RESTORED_VERIFIED,
+            DispositionRole.ON_SITE_OPERATOR,
+            DispositionHint.CONFIRM_REUPLOAD,
+        )
     assert _queue_snapshot(database) == before
     assert segment.read_bytes() == original_ciphertext
