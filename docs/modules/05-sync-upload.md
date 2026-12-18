@@ -36,10 +36,10 @@ flowchart LR
 ```
 
 上传在独立后台任务中运行，读取不可变分段。采集线程不等待 HTTP，也不共享可变文件句柄。
-只有正式且硬件质量为 `VALID` 的已关闭会话可在同一 SQLite 事务中提升原始分段、加密
-`FormalUploadEnvelope` 并创建 `READY_FOR_NETWORK` handoff；`INVALID`、取消、中断、
-不完整或部分采集会话绝不创建 handoff。密封分段本身不是“立即入队上传”的承诺，网络队列
-只消费这个有效会话的原子 handoff。
+常规正式 `VALID` 会话在同一 SQLite 事务中提升原始分段、加密
+`FormalUploadEnvelope` 并创建 `READY_FOR_NETWORK` handoff。密封分段本身不是
+“立即入队上传”的承诺；无效或未完成的联调采集留存不等于正式有效会话或云端确认，
+已有受阻 handoff 的回退处置见下文。
 
 ## 4. 同步协议
 
@@ -102,6 +102,36 @@ RAY-99 的 `LOCAL_BASIC_COPY` 在本地基础报告生成后进入独立的持�
 - 客户端重启后从 SQLite 恢复任务，不依赖内存状态；
 - 会话完成前后均可查询服务端缺段，只补传缺失或摘要不一致项；
 - 大分段可进一步使用对象存储分片上传，但业务分段边界保持不变。
+
+### 6.1 7443 联调回退：受阻记录的本地核查
+
+**回退前**：联调运维先确认计划回退的目标、服务版本和客户端上传契约是否兼容，尤其是
+接收 `INVALID`（无效）和 `INCOMPLETE`（未完成）记录的契约。通过获准的检查与既有诊断
+确认影响范围，保留待传与受阻记录的基线、本地原始分段和清单。不能确认兼容时，先升级给联调运维，
+不要继续切换。本节只说明本地核查；试点仅登记、不启动，不授权真实切换或上传。
+
+**回退后**：RAY-1139 的本地判定只针对正式会话上传队列中状态为 `BLOCKED` 的
+`INVALID` / `INCOMPLETE` 记录，不改变 `VALID`、普通重试、冲突或已确认记录的既有处理方式。
+`BLOCKED` 不是上传成功；错误码或时间碰巧吻合也不能证明由回退引起。
+
+| 本地提示 | 谁处理、下一步是什么 |
+| --- | --- |
+| 仍不兼容 | 联调运维核验目标并按获准流程恢复兼容；现场保留本地材料，不重试。 |
+| 无法确认兼容性或本次受阻原因 | 交技术支持核查脱敏诊断与证据；保留本地记录，不重试。 |
+| 兼容已恢复，且本次受阻原因已核实 | 核对同一事故、队列操作、会话和尝试次数的证据。对同一记录快照和当前操作人员执行既有身份与授权检查；两项都通过才提示现场操作员确认是否需要补传。缺失、失配或未通过时，交技术支持核查，不重试。 |
+
+确认提示不执行补传，也不改变授权或标记成功。若没有获准的处置入口，保持受阻并交技术支持；
+不要绕过鉴权、直接修改数据库或把任何回退提示当作重放入口。已有的普通断点续传不解除此次阻断。
+
+技术支持可在开发工作区离线查看已有的脱敏诊断快照：
+`UV_OFFLINE=1 ./dev run python -m client.sync.blocked_upload_guidance SNAPSHOT.json`
+（Windows：先临时设置 `$env:UV_OFFLINE="1"`，用 `pwsh -File dev.ps1 run python -m client.sync.blocked_upload_guidance SNAPSHOT.json`，之后恢复变量）。
+快照的 `record` 包含 `operation_id`、`kind`、`session_id`、`state`、`attempt_count` 和 `validity`；
+`incident` 包含 `incident_id` 和 `compatibility`（`unknown`、`incompatible`、`restored`）。
+只在独立核实后附加 `evidence`（`incident_id`、`operation_id`、`session_id` 和 `attempt_count`），
+只使用现有检查的结果填入 `checks`（对应的完整 `record`、布尔型 `identity_matches` 和 `authorized`）；
+缺少事实就省略可选字段，不要自行假定通过。不要放入原始采集、个人资料或凭据。
+此诊断不采集证据，也不接触运行数据库、网络或队列；无关记录不输出提示。
 
 ## 7. 离线与容量策略
 
