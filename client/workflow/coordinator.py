@@ -4,6 +4,14 @@ from pathlib import Path
 import re
 
 from client.cloud.lease_runtime import HardwareLeaseUnavailable
+from client.sync.blocked_upload_disposition import (
+    BlockedUploadRecord,
+    ExistingUploadChecks,
+    RollbackIncident,
+    VerifiedRollbackBlock,
+    assess_blocked_upload,
+)
+from client.sync.blocked_upload_guidance import blocked_upload_notice
 
 from .models import (
     AnalysisStatus,
@@ -86,6 +94,7 @@ class ScreeningCoordinator:
         self._lifecycle_status = LifecycleStatus.DRAFT
         self._validity = SessionValidity.UNKNOWN
         self._upload_status = UploadStatus.LOCAL_ONLY
+        self._blocked_upload_notice: str | None = None
         self._analysis_status = AnalysisStatus.NOT_REQUESTED
         self._report_status = ReportStatus.NOT_AVAILABLE
         self._report_id: str | None = None
@@ -110,7 +119,7 @@ class ScreeningCoordinator:
             report_id=self._report_id,
             report_version=self._report_version,
             error=self._error,
-            notice=self._notice,
+            notice="\n".join(filter(None, (self._notice, self._blocked_upload_notice))) or None,
             preflight_checks=self._preflight_checks,
             preflight_ready=self._preflight_ready,
             position_guidance=(
@@ -426,7 +435,7 @@ class ScreeningCoordinator:
         self._remaining_seconds = None
         self._lifecycle_status = LifecycleStatus.PREFLIGHT
         self._validity = SessionValidity.UNKNOWN
-        self._upload_status = UploadStatus.LOCAL_ONLY
+        self.record_upload_status(UploadStatus.LOCAL_ONLY)
         self._analysis_status = AnalysisStatus.NOT_REQUESTED
         self._report_status = ReportStatus.NOT_AVAILABLE
         self._report_id = None
@@ -450,7 +459,7 @@ class ScreeningCoordinator:
         self._participant_context = None
         self._lifecycle_status = LifecycleStatus.DRAFT
         self._validity = SessionValidity.UNKNOWN
-        self._upload_status = UploadStatus.LOCAL_ONLY
+        self.record_upload_status(UploadStatus.LOCAL_ONLY)
         self._analysis_status = AnalysisStatus.NOT_REQUESTED
         self._report_status = ReportStatus.NOT_AVAILABLE
         self._report_id = None
@@ -487,7 +496,7 @@ class ScreeningCoordinator:
                 )
                 return
             self._validity = SessionValidity.VALID
-            self._upload_status = UploadStatus.PENDING
+            self.record_upload_status(UploadStatus.PENDING)
             self._analysis_status = AnalysisStatus.QUEUED
             report_id, version = self._reports.create_basic_report(session_id)
         except Exception as exc:
@@ -567,6 +576,26 @@ class ScreeningCoordinator:
 
     def record_upload_status(self, status: UploadStatus) -> None:
         self._upload_status = status
+        self._blocked_upload_notice = None
+
+    def record_blocked_upload(
+        self,
+        record: BlockedUploadRecord,
+        *,
+        incident: RollbackIncident,
+        evidence: VerifiedRollbackBlock | None = None,
+        checks: ExistingUploadChecks | None = None,
+    ) -> None:
+        """Project an already assessed local snapshot into the existing notice banner."""
+
+        if record.session_id != self._session_id:
+            return
+        notice = blocked_upload_notice(assess_blocked_upload(
+            record, incident=incident, evidence=evidence, checks=checks,
+        ))
+        if notice is not None:
+            self._upload_status = UploadStatus.BLOCKED
+            self._blocked_upload_notice = notice
 
     def record_cloud_failure(self) -> None:
         if self._report_status is not ReportStatus.BASIC_READY:
