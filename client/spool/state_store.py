@@ -202,6 +202,7 @@ class SyncHandoff:
     manifest_sha256: str
     attempt_count: int
     local_quality_outcome: ValidityStatus = ValidityStatus.VALID
+    operation_id: UUID | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -1112,6 +1113,29 @@ class StateStore:
                 raise KeyError(session_id) from None
             return LEGACY_STATE_NAMES[self._queue.get(operation_id).state]
 
+    def blocked_upload_snapshot(self, session_id: str):
+        """Read the same persisted handoff and operation without taking a lease."""
+        from client.sync.blocked_upload_disposition import BlockedUploadRecord
+
+        with self._lock:
+            stored_id = self._stored_sync_handoff_id(session_id)
+            row = self._connection.execute(
+                """SELECT h.operation_id, h.expected_cloud_manifest_sha256,
+                          s.validity_status, h.manifest_sha256
+                   FROM sync_handoffs h JOIN sessions s USING(session_id)
+                   WHERE h.session_id=?""", (stored_id,),
+            ).fetchone()
+            if row is None or row[0] is None:
+                return None
+            stored = self._queue.get(UUID(row[0]))
+            operation = stored.operation
+            if operation.payload_ref != stored_id or operation.payload_digest != row[3]:
+                return None
+            return BlockedUploadRecord(
+                operation.operation_id, operation.kind, stored_id, stored.state,
+                stored.attempt_count, ValidityStatus(row[2]),
+            ), row[1]
+
     def _operation_id(self, session_id: str) -> UUID:
         """The queue entry of a handoff; KeyError when the handoff does not exist."""
 
@@ -1470,6 +1494,7 @@ class StateStore:
                     ended_at_ns=int(row[4]),
                     manifest_sha256=str(row[5]),
                     attempt_count=self._queue.get(operation.operation_id).attempt_count,
+                    operation_id=operation.operation_id,
                     local_quality_outcome=ValidityStatus(str(row[6])),
                 )
 

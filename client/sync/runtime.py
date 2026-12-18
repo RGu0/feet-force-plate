@@ -15,6 +15,7 @@ from client.reporting.pdf import BasicReportPdfRenderer
 
 from .persistent_upload import HttpIngestionClient, PersistentUploadQueue
 from .report_copy import ReportCopyUploader
+from .rollback_evidence import UNKNOWN, RollbackEvidenceReader
 
 
 _LOGGER = logging.getLogger(__name__)
@@ -172,6 +173,7 @@ class PackagedUploadRuntime:
         upload_scheduler,
         http_client,
         report_copy_uploader=None,
+        evidence_reader=None,
     ) -> None:
         self._spool_root = Path(spool_root)
         self._key_provider = key_provider
@@ -179,6 +181,7 @@ class PackagedUploadRuntime:
         self._upload_scheduler = upload_scheduler
         self._http_client = http_client
         self._report_copy_uploader = report_copy_uploader
+        self._evidence_reader = evidence_reader
         self._lock = threading.RLock()
         self._started = False
         self._closed = False
@@ -186,6 +189,13 @@ class PackagedUploadRuntime:
     @property
     def recovery_client(self) -> HttpIngestionClient:
         return self._http_client
+
+    def blocked_upload_disposition(self, session_id: str):
+        """Explicit synchronous diagnostic; call off the UI thread."""
+        if self._closed or self._evidence_reader is None:
+            return UNKNOWN
+        result = self._evidence_reader.read(session_id)
+        return UNKNOWN if self._closed else result
 
     def start(self) -> None:
         with self._lock:
@@ -260,6 +270,9 @@ def build_packaged_upload_runtime(
             )
             coordinated = _CoordinatedUploadQueue(coordinated, report_copy_uploader)
         scheduler = _UploadScheduler(coordinated, access_runtime)
+        reader = None
+        if getattr(settings, "integration_mode", False) and getattr(http_client, "rollback_target", None):
+            reader = RollbackEvidenceReader(physical_store, http_client, access_runtime, session)
     except Exception:
         if report_copy_uploader is not None:
             report_copy_uploader.close()
@@ -272,6 +285,7 @@ def build_packaged_upload_runtime(
         upload_scheduler=scheduler,
         http_client=http_client,
         report_copy_uploader=report_copy_uploader,
+        evidence_reader=reader,
     )
 
 

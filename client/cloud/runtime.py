@@ -347,6 +347,14 @@ class ClientAccessRuntime:
         state = self._store.load()
         return 30 if state is None else state.lock_timeout_minutes
 
+    def peek_upload_session(self) -> AuthenticatedInstitutionSession | None:
+        """Read the current principal without refreshing, logging in or writing."""
+        with self._token_lock:
+            if (self._closed or self._access_expires_at is None
+                    or self._access_expires_at <= self._now() + self._REFRESH_EARLY):
+                return None
+            return self._session
+
     def current_access_token(self) -> str:
         with self._token_lock:
             if self._session is None or self._access_expires_at is None:
