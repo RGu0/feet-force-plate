@@ -1,14 +1,19 @@
 from contextlib import closing
+from datetime import UTC, datetime, timedelta
+from functools import partial
+from types import SimpleNamespace
 from dataclasses import replace
 import sqlite3
 from uuid import UUID, uuid4
 
 import numpy as np
+import httpx
 import pytest
 from techflex_cloud_foundation import OperationState
 from techflex_cloud_foundation.contracts.cloud import ValidityStatus
 
 from client.device.protocol import RawFrame
+from client.sync import runtime
 from client.spool.operation_queue import QUEUE_KIND
 from client.spool.segments import ImmutableSegmentWriter
 from client.spool.state_store import SensitiveBlobCodec, StateStore, ValidSegmentRecord
@@ -216,3 +221,81 @@ def test_disposition_preserves_synthetic_queue_and_original_frames(blocked_captu
         )
     assert _queue_snapshot(database) == before
     assert segment.read_bytes() == original_ciphertext
+
+
+def test_packaged_evidence_reads_are_bound_and_side_effect_free(
+    monkeypatch, blocked_capture, tmp_path,
+):
+    database, segment, session_id, _ = blocked_capture
+    keys = _SyntheticKeys()
+    settings = SimpleNamespace(base_url="https://integration.test:7443",
+                               verify=True, integration_mode=True)
+    owner = SimpleNamespace(tenant_id=str(uuid4()), account_id=str(uuid4()),
+                            client_installation_id=str(uuid4()), access_token="synthetic")
+    access = SimpleNamespace(peek_upload_session=lambda: owner)
+    before = _queue_snapshot(database)
+    ciphertext = segment.read_bytes()
+    digest = "b" * 64
+    now = datetime.now(UTC)
+    data = dict(target=settings.base_url, incident_id=str(uuid4()), session_id=session_id,
+                operation_id=before[0][2], attempt_count=before[0][5], manifest_sha256=digest,
+                compatibility="restored", cause_verified=True, identity_matches=True,
+                authorized=True, expires_at=(now + timedelta(seconds=45)).isoformat())
+    payload = {"data": data, "meta": {"server_time": now.isoformat()}}
+    requests = []
+
+    def handle(request):
+        requests.append(request)
+        assert request.method == "GET"
+        assert request.url.path == f"/v1/sessions/{session_id}/rollback-evidence"
+        assert dict(request.url.params) == {
+            "operation_id": before[0][2], "attempt_count": str(before[0][5]),
+            "manifest_sha256": digest,
+        }
+        assert request.headers["Authorization"] == "Bearer synthetic"
+        assert request.headers["X-Terminal-ID"] == owner.client_installation_id
+        return httpx.Response(200, json=payload)
+
+    monkeypatch.setattr(runtime, "HttpIngestionClient", partial(
+        runtime.HttpIngestionClient, transport=httpx.MockTransport(handle),
+    ))
+    unknown = BlockedUploadDisposition(RollbackClassification.CAUSE_UNKNOWN)
+    with closing(StateStore(database, SensitiveBlobCodec(keys))) as store, closing(
+        runtime.build_packaged_upload_runtime(tmp_path, settings, owner, access, keys, None, store)
+    ) as packaged:
+        read = partial(packaged.blocked_upload_disposition, session_id)
+        assert read() == unknown and not requests
+        store.record_expected_cloud_manifest_sha256(session_id, digest)
+        writes = store._connection.total_changes
+        for _ in range(2):
+            assert read() == BlockedUploadDisposition(
+                RollbackClassification.RESTORED_VERIFIED, DispositionRole.ON_SITE_OPERATOR,
+                DispositionHint.CONFIRM_REUPLOAD,
+            )
+        assert len(requests) == 2
+        payload["data"] = dict(data, compatibility="incompatible")
+        assert read() == BlockedUploadDisposition(RollbackClassification.STILL_INCOMPATIBLE)
+        for field, value in [
+            ("target", "https://another.test:7443"), ("operation_id", str(uuid4())),
+            ("session_id", str(uuid4())), ("attempt_count", True), ("attempt_count", 2),
+            ("manifest_sha256", "c" * 64), ("cause_verified", False),
+            ("identity_matches", False), ("authorized", 1), ("authorized", False),
+            ("incident_id", ""), ("compatibility", "unknown"),
+            ("expires_at", now.isoformat()), ("expires_at", (now + timedelta(days=1)).isoformat()),
+        ]:
+            payload["data"] = dict(data, **{field: value})
+            assert read() == unknown
+        payload["data"] = None
+        assert read() == unknown
+        payload["data"] = data
+        sequence = iter((owner, None))
+        access.peek_upload_session = lambda: next(sequence)
+        assert read() == unknown
+        count = len(requests)
+        access.peek_upload_session = lambda: SimpleNamespace(
+            **{**vars(owner), "account_id": str(uuid4())},
+        )
+        assert read() == unknown and len(requests) == count
+        assert store._connection.total_changes == writes
+    assert _queue_snapshot(database) == before
+    assert segment.read_bytes() == ciphertext

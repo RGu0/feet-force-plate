@@ -628,6 +628,29 @@ class PersistentUploadQueueTests(unittest.TestCase):
         )
         self.assertTrue(sealed.path.exists())
 
+    def test_original_completion_carries_only_the_leased_attempt(self) -> None:
+        self._commit(self._seal(0), local_quality_outcome=ValidityStatus.INVALID)
+        remote = _IngestionService()
+        sent = []
+
+        def reject(request):
+            sent.append(request)
+            return httpx.Response(422, json={})
+
+        client = HttpIngestionClient("https://integration.test:7443", terminal_id=uuid4(),
+                                     transport=httpx.MockTransport(reject))
+        self.addCleanup(client.close)
+        for name in ("get_status", "create_subject", "create_consent",
+                     "create_session", "list_segments", "put_segment"):
+            setattr(client, name, getattr(remote, name))
+        self.assertIs(self._queue(client).upload_next(_Tokens()), UploadCycleOutcome.BLOCKED)
+        record, digest = self.store.blocked_upload_snapshot(str(self.session_id))
+        self.assertEqual(len(sent), 1)
+        self.assertEqual(sent[0].url.path, f"/v1/sessions/{self.session_id}/complete")
+        self.assertEqual(sent[0].headers["X-Upload-Operation-ID"], str(record.operation_id))
+        self.assertEqual(sent[0].headers["X-Upload-Attempt-Count"], str(record.attempt_count))
+        self.assertEqual(sent[0].headers["X-Content-SHA256"], digest)
+
     def test_invalid_capture_uses_original_segments_and_matching_receipt(self) -> None:
         sealed = self._seal(0)
         local_bytes = sealed.path.read_bytes()

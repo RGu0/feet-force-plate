@@ -13,6 +13,7 @@ from pathlib import Path
 import re
 import time
 from typing import Any, Protocol
+from urllib.parse import urlsplit
 from uuid import UUID
 
 import httpx
@@ -502,11 +503,17 @@ class PersistentUploadQueue:
                 segment=segment.metadata,
             )
 
+        trace = {}
+        if (isinstance(self._client, HttpIngestionClient)
+                and self._client.rollback_target and handoff.operation_id is not None
+                and handoff.local_quality_outcome in (ValidityStatus.INVALID, ValidityStatus.INCOMPLETE)):
+            trace["attempt"] = (handoff.operation_id, handoff.attempt_count)
         completion = self._client.complete_session(
             access_token,
             envelope.session_id,
             manifest,
             completion_key(manifest),
+            **trace,
         )
         self._require_completion(
             completion,
@@ -784,6 +791,25 @@ class HttpIngestionClient:
             transport=transport,
         )
         self._terminal_id = terminal_id
+        target = urlsplit(base_url)
+        self.rollback_target = (
+            base_url.rstrip("/") if target.scheme == "https" and target.port == 7443
+            and target.path in ("", "/") and not target.query and not target.fragment
+            and target.username is None else None
+        )
+
+    def rollback_evidence(self, access_token, record, digest):
+        """One authenticated read, without token refresh, retries or upload."""
+        if self.rollback_target is None:
+            return None
+        response = self._client.request(
+            "GET", f"/v1/sessions/{UUID(record.session_id)}/rollback-evidence",
+            params={"operation_id": str(record.operation_id),
+                    "attempt_count": record.attempt_count, "manifest_sha256": digest},
+            headers={"Authorization": f"Bearer {access_token}",
+                     "X-Terminal-ID": str(self._terminal_id), "Cache-Control": "no-store"},
+        )
+        return response.content if response.status_code == 200 else None
 
     def close(self) -> None:
         self._client.close()
@@ -938,13 +964,20 @@ class HttpIngestionClient:
         session_id: UUID,
         manifest: SessionManifest,
         idempotency_key: str,
+        *,
+        attempt: tuple[UUID, int] | None = None,
     ) -> ManifestCompletionResponse:
+        trace = {}
+        if attempt is not None and self.rollback_target:
+            trace = {"X-Upload-Operation-ID": str(attempt[0]),
+                     "X-Upload-Attempt-Count": str(attempt[1])}
         return self._model_request(
             "POST",
             f"/v1/sessions/{session_id}/complete",
             ManifestCompletionResponse,
             access_token,
             headers={
+                **trace,
                 "Idempotency-Key": idempotency_key,
                 "X-Content-SHA256": canonical_sha256(manifest),
                 "X-Schema-Version": manifest.schema_version,
