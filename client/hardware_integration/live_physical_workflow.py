@@ -883,11 +883,13 @@ class LivePhysicalCapture:
                 self._retain_interrupted_attempt(attempt, reason=reason)
             gate.fail_session()
             try:
-                state.stager.discard(reason=reason)
-            except Exception as cleanup_error:
+                state.stager.retain_poisoned()
+            except Exception as retention_error:
+                # The frames stay in staging; the next client start parks them.
+                _LOGGER.exception("failed session could not be set aside")
                 exc.add_note(
-                    "final-session cleanup also failed with "
-                    f"{type(cleanup_error).__name__}"
+                    "captured stages were left in staging after "
+                    f"{type(retention_error).__name__}"
                 )
             with self._state_lock:
                 self._states.pop(session_id, None)

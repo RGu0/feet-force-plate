@@ -2,7 +2,7 @@
 
 ## 1. 目标
 
-把通过硬件质量门的会话可靠地保存为可独立同步、校验和恢复的小分段，保证在断网、崩溃、断电或云端故障时有效数据仍然存在。采集未通过时，临时数据必须丢弃，不能形成正式会话。
+把通过硬件质量门的会话可靠地保存为可独立同步、校验和恢复的小分段，保证在断网、崩溃、断电或云端故障时有效数据仍然存在。采集未通过时，临时数据不能形成正式会话；已落盘的原始帧移入本机归档目录保留，不自动删除。
 
 ## 2. 职责边界
 
@@ -31,7 +31,7 @@ flowchart LR
     QUALITY -->|"VALID"| PROMOTE["Atomic promotion to sessions/<id>"]
     PROMOTE --> DB["SQLite valid-session index"]
     DB --> HANDOFF["READY_FOR_NETWORK handoff"]
-    QUALITY -->|"INVALID"| DISCARD["Delete .staging/<id>"]
+    QUALITY -->|"INVALID"| ARCHIVE["Archive as a failed capture"]
     RECOVERY["RecoveryScanner"] --> TEMP
     RECOVERY --> DB
 ```
@@ -65,8 +65,9 @@ flowchart LR
    SQLite 事务登记会话、原始分段、派生力学文件和 `READY_FOR_NETWORK` 交接。原始分段
    只含成功解码的真实帧；派生文件可额外含按相邻真实帧插值的重建帧及其通信完整性审计；
 9. 登记成功后删除登记标记。若在“目录已提升、SQLite 未提交”之间断电，启动扫描根据
-   标记精确补登记一次；若仍是 `.staging/<id>`，则删除而非恢复部分采集；
-10. `INVALID` 会话删除 `.staging/<id>`，不写正式 SQLite 会话记录，也不产生同步任务。
+   标记精确补登记一次；若仍是 `.staging/<id>`，则按第 6 节移入归档，不恢复成正式会话；
+10. `INVALID` 会话移入 `spool-failed-captures`，不写正式 SQLite 会话记录，也不产生同步任务
+   （Integration 构建改为按无效会话归档上传）。
 
 上传模块只读取 `SEALED` 及之后状态的不可变文件。
 
@@ -94,8 +95,12 @@ manifest_hash
 
 启动时：
 
-- 扫描 `.staging`、已提升会话和 SQLite 状态；
-- 未完成的 `.staging/<id>` 一律删除，不把断电前的部分采集恢复成正式会话；
+- 扫描 `.staging`、`.sa`（阶段尝试）、已提升会话和 SQLite 状态；
+- `.staging` 和 `.sa` 中含已落盘帧的目录不删除，也不恢复成正式会话。已写好失败说明的移入
+  `spool-failed-captures`；其余移入 `spool-interrupted`，并附加密的 `interrupted.json`，
+  标明 `MANUAL_HANDLING_REQUIRED`（RAY-1118）；
+- 最近一小时内写过的目录留到以后的启动处理，因为客户端没有单实例锁，该目录可能属于另一个
+  正在采集的客户端；某个目录移动失败只记日志，不阻止启动；
 - 已提升且保有有效登记标记、但尚未写入 SQLite 的会话，验证其原始/派生加密文件后补写
   一次正式登记；登记标记随成功提交删除，重复启动不重复登记；
 - 已提升但无法验证的文件隔离，禁止进入网络交接；

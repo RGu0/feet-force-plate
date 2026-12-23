@@ -5,6 +5,7 @@ from __future__ import annotations
 import base64
 from dataclasses import asdict, dataclass
 import json
+import logging
 import os
 from pathlib import Path
 import shutil
@@ -35,7 +36,11 @@ from .segments import (
     read_segment,
     write_session_manifest,
 )
-from .stage_attempt import SealedStageAttempt, interrupted_attempt_archive
+from .stage_attempt import (
+    SealedStageAttempt,
+    interrupted_attempt_archive,
+    park_interrupted_directory,
+)
 from .state_store import (
     KeyProvider,
     SensitiveBlobCodec,
@@ -47,6 +52,11 @@ from .state_store import (
 
 _STAGE_WINDOW_POLICY_VERSION = "operator-started-stage-window/1"
 _FAILURE_RECORD = "failure.enc"
+_MANUAL_HANDLING_REQUIRED = "MANUAL_HANDLING_REQUIRED"
+# The application has no single-instance lock.  Directories written to this
+# recently may belong to a capture in another running client.
+_UNFINISHED_CAPTURE_QUIET_NS = 60 * 60 * 1_000_000_000
+_LOGGER = logging.getLogger(__name__)
 
 
 def _write_atomic_json(path: Path, payload: dict[str, object]) -> None:
@@ -112,6 +122,68 @@ def _promote_failed_capture(root: Path, staging: Path) -> None:
     fsync_directory(staging.parent)
     fsync_directory(archive)
     fsync_directory(archive.parent)
+
+
+def _captured_files(directory: Path) -> tuple[Path, ...]:
+    # A crash before the final rename leaves a full segment as .tmp.
+    return tuple(
+        sorted(
+            path
+            for path in directory.rglob("*")
+            if path.suffix in {".ffps", ".tmp"} and path.is_file()
+        )
+    )
+
+
+def park_unfinished_captures(
+    root: str | Path, key_provider: KeyProvider, *, now_ns: int
+) -> int:
+    """Set aside captures an earlier run could not finish, such as on a full disk.
+
+    Nothing is deleted or promoted to a formal session.  Every parked directory
+    carries an encrypted record saying that it needs manual handling.  One
+    directory that cannot be moved must not keep the client from starting.
+    """
+
+    spool = Path(root)
+    parked = 0
+    for source in (spool / ".staging", spool / ".sa"):
+        if not source.is_dir():
+            continue
+        for directory in sorted(source.iterdir()):
+            try:
+                if not directory.is_dir():
+                    continue
+                files = _captured_files(directory)
+                if not files:
+                    continue
+                newest_ns = max(
+                    path.stat().st_mtime_ns for path in (directory, *files)
+                )
+                if now_ns - newest_ns < _UNFINISHED_CAPTURE_QUIET_NS:
+                    continue
+                if (directory / _FAILURE_RECORD).is_file():
+                    _promote_failed_capture(spool, directory)
+                else:
+                    park_interrupted_directory(
+                        spool,
+                        directory,
+                        record={
+                            "schema_version": "unfinished-capture/1",
+                            "disposition": _MANUAL_HANDLING_REQUIRED,
+                            "source": source.name,
+                            "reason": "found unfinished at client startup",
+                            "file_names": [
+                                path.relative_to(directory).as_posix()
+                                for path in files
+                            ],
+                        },
+                        key_provider=key_provider,
+                    )
+                parked += 1
+            except Exception:
+                _LOGGER.exception("unfinished capture could not be set aside")
+    return parked
 
 
 @dataclass(frozen=True, slots=True)
@@ -359,6 +431,37 @@ class ValidSessionStager:
         if self.staging_directory.exists():
             shutil.rmtree(self.staging_directory)
             fsync_directory(self._staging_root)
+
+    def retain_poisoned(self) -> None:
+        """Keep the stages already on disk after final storage has failed."""
+
+        if self._poisoned_reason is None:
+            raise RuntimeError("only a poisoned session can be set aside")
+        directory = self.staging_directory
+        files = _captured_files(directory) if directory.exists() else ()
+        if not files:
+            return
+        verified = [segment.path.name for segment in self._sealed]
+        park_interrupted_directory(
+            self._root,
+            directory,
+            record={
+                "schema_version": "interrupted-session/1",
+                "disposition": _MANUAL_HANDLING_REQUIRED,
+                "session_id": self._session_id,
+                "reason": self._poisoned_reason,
+                "started_at_ns": self._started_at_ns,
+                "stage_windows": [asdict(window) for window in self._stage_windows],
+                "segment_names": verified,
+                # Left by the merge that failed; not part of a completed stage.
+                "unmerged_file_names": [
+                    path.relative_to(directory).as_posix()
+                    for path in files
+                    if path.name not in verified
+                ],
+            },
+            key_provider=self._key_provider,
+        )
 
     def preserve_quality_failure(
         self, *, ended_at_ns: int, diagnostic: dict[str, object]

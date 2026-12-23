@@ -133,10 +133,14 @@ class RawFrame:
 ### 阶段重试
 
 通信中断、5 秒无有效信号、阶段取消或阶段处理异常时，该次尝试已记录的帧连同加密说明
-移入本机 `spool-interrupted` 目录保留，不参与上传和报告（RAY-1041 R9）。应用关闭或重启后，未完成会话已落盘的
-阶段分段留在 `spool/.staging`，出货客户端的启动流程不删除它们。本地存储失败时
-已完成阶段仍会删除，见 RAY-1118；非 Integration 构建的无效会话只存本机、不上传，见
-RAY-1117。
+移入本机 `spool-interrupted` 目录保留，不参与上传和报告（RAY-1041 R9）。非 Integration 构建的
+无效会话只存本机、不上传，见 RAY-1117。
+
+本地存储失败（磁盘写满、写入错误）且无法回滚时，本次采集终止且不能重试，但已落盘的帧
+不删除（RAY-1118）。已完成阶段移入 `spool-interrupted/<会话标识>`，附加密的
+`interrupted.json`，其中 `disposition` 为 `MANUAL_HANDLING_REQUIRED`，并列出已完成阶段的
+分段和未合并的残留文件。磁盘仍写不进该说明时，文件留在原处，由下次启动处理，见
+[模块 03](03-local-session-spool.md) 第 6 节。
 
 ## 8. 设计原理
 
