@@ -19,6 +19,7 @@ from dataclasses import dataclass
 import hashlib
 import json
 from pathlib import Path
+import stat
 
 from pydantic import ValidationError
 
@@ -56,7 +57,7 @@ def legacy_chain_files(root: Path) -> tuple[Path, ...]:
     present = [
         root / name
         for name in LEGACY_GENERATION_FILENAMES
-        if (root / name).is_file() and (root / name).stat().st_size
+        if _has_content(root / name)
     ]
     if any(_first_line_kind(path) == "other" for path in present):
         return tuple(present)
@@ -120,6 +121,20 @@ def _summary(
 def _legacy_record_digest(event: object, previous_sha256: str | None) -> str:
     previous_digest_bytes = bytes.fromhex(previous_sha256) if previous_sha256 else b""
     return hashlib.sha256(canonical_json_bytes(event) + previous_digest_bytes).hexdigest()
+
+
+def _has_content(path: Path) -> bool:
+    """Whether ``path`` is a non-empty file.
+
+    One ``stat`` answers both questions: another client starting at the same
+    moment may move the file into the archive between two separate checks.
+    """
+
+    try:
+        status = path.stat()
+    except FileNotFoundError:
+        return False
+    return stat.S_ISREG(status.st_mode) and status.st_size > 0
 
 
 def _first_line_kind(path: Path) -> str:

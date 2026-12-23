@@ -6,6 +6,7 @@ import hashlib
 import json
 import multiprocessing
 import os
+import stat
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from uuid import UUID, uuid5
@@ -374,6 +375,39 @@ def test_simultaneous_first_starts_neither_crash_nor_lose_the_old_log(tmp_path: 
     store = SafeClientEventStore(root)
     anchors = store.anchors()
     assert anchors and all(a["legacy_head_sha256"] == head for a in anchors)  # chain reads fine
+
+
+def test_a_file_moved_away_while_the_log_is_being_listed_is_not_an_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = tmp_path / "safe-events"
+    written, _ = _write_legacy_log(root, (2, 3))
+    archive = root / LEGACY_DIRECTORY_NAME
+    archive.mkdir()
+    moving = root / "events.1.jsonl"
+    real_stat = Path.stat
+    looked_at = 0
+
+    def stat_then_lose_the_file(self: Path, **kwargs: object) -> object:
+        nonlocal looked_at
+        result = real_stat(self, **kwargs)
+        if self == moving:
+            looked_at += 1
+            if looked_at == 1:  # the other process moves it right after our first look
+                moving.replace(archive / moving.name)
+        return result
+
+    monkeypatch.setattr(Path, "stat", stat_then_lose_the_file)
+    # Python versions differ in whether is_file() goes through Path.stat().
+    monkeypatch.setattr(
+        Path, "is_file", lambda self: self.exists() and stat.S_ISREG(self.stat().st_mode)
+    )
+
+    safe_events._archive_legacy_chain(root)
+
+    assert looked_at >= 1
+    for name, data in written.items():
+        assert (archive / name).read_bytes() == data
 
 
 def test_a_file_another_process_already_moved_is_skipped_not_an_error(
