@@ -42,6 +42,13 @@ def scaled_brand_logo_for_display(
     return rendered
 
 
+SERVER_CONFIG_MISSING_STATUS = "安装包缺少服务器配置"
+SERVER_CONFIG_MISSING_GUIDANCE = (
+    "安装包缺少服务器配置，请联系服务商更换带配置的安装包。"
+    "无需检查压力垫或驱动。"
+)
+
+
 class InstitutionAccessWindow(QMainWindow):
     """Faithful P-00/P-00b UI; authentication remains an injected concern."""
 
@@ -54,6 +61,7 @@ class InstitutionAccessWindow(QMainWindow):
         hardware_connection_ready: Callable[[], bool] | None = None,
         allow_local_test_handoff: bool = False,
         environment_label: str | None = None,
+        server_config_missing: bool = False,
     ) -> None:
         super().__init__()
         self.setObjectName("institutionAccessWindow")
@@ -67,6 +75,7 @@ class InstitutionAccessWindow(QMainWindow):
         self._hardware_connection_ready = hardware_connection_ready
         self._allow_local_test_handoff = allow_local_test_handoff
         self._environment_label = environment_label
+        self._server_config_missing = server_config_missing
         self._local_test_accounts: dict[str, str] = {}
         self._stack = QStackedWidget()
         self._stack.setObjectName("institutionAccessStack")
@@ -76,6 +85,20 @@ class InstitutionAccessWindow(QMainWindow):
         self._stack.addWidget(self._registration_page)
         self.setCentralWidget(self._stack)
         apply_design_system(self)
+        if server_config_missing:
+            self._present_missing_server_config()
+
+    def _present_missing_server_config(self) -> None:
+        """Without a server the hardware is never probed, so do not blame it."""
+
+        for name, width in (("accessFormNotice", 354), ("registrationFormNotice", 498)):
+            notice = self.findChild(QLabel, name)
+            notice.setText(SERVER_CONFIG_MISSING_GUIDANCE)
+            # The centred cards ignore the height of wrapped text on their own.
+            notice.setMinimumHeight(notice.heightForWidth(width))
+            notice.show()
+        for name in ("RECHECK_LOGIN_HARDWARE", "RECHECK_ACTIVATION_HARDWARE"):
+            self.findChild(QPushButton, name).hide()
 
     def _build_login_page(self) -> QWidget:
         page = QWidget()
@@ -445,6 +468,9 @@ class InstitutionAccessWindow(QMainWindow):
         self._stack.setCurrentWidget(self._login_page)
 
     def _submit_login(self, account: str, password: str) -> None:
+        if self._server_config_missing:
+            self._present_missing_server_config()
+            return
         notice = self.findChild(QLabel, "accessFormNotice")
         notice.setStyleSheet("color: #C23B3B; font-size: 14px;")
         if not account.strip() or not password:
@@ -501,6 +527,9 @@ class InstitutionAccessWindow(QMainWindow):
         password: str,
         password_confirmation: str,
     ) -> None:
+        if self._server_config_missing:
+            self._present_missing_server_config()
+            return
         notice = self.findChild(QLabel, "registrationFormNotice")
         notice.setStyleSheet("color: #C23B3B; font-size: 14px;")
         local_test_code = activation_code.strip().upper() == LOCAL_UI_TEST_LICENSE
@@ -591,11 +620,15 @@ class InstitutionAccessWindow(QMainWindow):
             self._update_activation_button(button)
 
     def _hardware_status_text(self) -> str:
+        if self._server_config_missing:
+            return SERVER_CONFIG_MISSING_STATUS
         if not self._hardware_connected:
             return "未发现可激活硬件"
         return "已连接可用压力设备"
 
     def _login_hardware_status_text(self) -> str:
+        if self._server_config_missing:
+            return SERVER_CONFIG_MISSING_STATUS
         if not self._hardware_connected:
             return "未发现可用压力设备"
         return "已连接可用压力设备"

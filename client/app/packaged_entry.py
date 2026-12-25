@@ -678,7 +678,9 @@ def build_institution_access_screen(
     """Expose P-00 and wire the production access runtime when configured."""
 
     if runtime is None:
-        return InstitutionAccessWindow(environment_label=environment_label)
+        return InstitutionAccessWindow(
+            environment_label=environment_label, server_config_missing=True
+        )
 
     def complete(session: SeedAuthenticatedInstitutionSession) -> None:
         if on_authenticated is not None:

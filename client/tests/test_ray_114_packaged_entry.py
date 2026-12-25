@@ -4,7 +4,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
-from PySide6.QtWidgets import QWidget
+from PySide6.QtWidgets import QLabel, QLineEdit, QPushButton, QWidget
 
 from client.app import packaged_entry
 from client.app.packaged_entry import (
@@ -70,6 +70,42 @@ def test_formal_entry_starts_with_the_p00_institution_access_screen(qtbot) -> No
 
     assert window.objectName() == "institutionAccessWindow"
     assert window.findChild(QWidget, "institutionLoginPage").isVisible()
+
+
+def test_package_without_server_config_does_not_blame_the_hardware(qtbot) -> None:
+    """Catch a config-less package sending the operator to check cables and drivers."""
+
+    window = packaged_entry.build_institution_access_screen()
+    qtbot.addWidget(window)
+    window.show()
+
+    def assert_page(status: str, notice: str, recheck: str) -> None:
+        assert window.findChild(QLabel, status).text() == "安装包缺少服务器配置"
+        guidance = window.findChild(QLabel, notice)
+        assert guidance.isVisible()
+        assert "缺少服务器配置" in guidance.text()
+        assert "更换带配置的安装包" in guidance.text()
+        assert not window.findChild(QPushButton, recheck).isVisible()
+
+    login = ("loginDeviceStatusText", "accessFormNotice", "RECHECK_LOGIN_HARDWARE")
+    assert_page(*login)
+    window.findChild(QLineEdit, "institutionAccountInput").setText("clinic-account")
+    window.findChild(QLineEdit, "institutionPasswordInput").setText("any-password")
+    window.findChild(QPushButton, "LOGIN_INSTITUTION").click()
+    assert_page(*login)
+
+    window.findChild(QPushButton, "OPEN_LICENSE_REGISTRATION").click()
+    registration = (
+        "activationHardwareStatusText",
+        "registrationFormNotice",
+        "RECHECK_ACTIVATION_HARDWARE",
+    )
+    assert_page(*registration)
+    window.findChild(QLineEdit, "assetSerialInput").setText("FFP-DP4864-000001")
+    window.findChild(QLineEdit, "licenseCodeInput").setText("any-code")
+    assert not window.findChild(QPushButton, "REGISTER_INSTITUTION").isEnabled()
+    window._submit_activation("clinic", "FFP-DP4864-000001", "any-code", "a" * 12, "a" * 12)
+    assert_page(*registration)
 
 
 def test_asset_serial_session_starts_hardware_gate_without_usb_identity_matching() -> None:
