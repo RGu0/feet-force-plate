@@ -27,6 +27,37 @@ def interrupted_attempt_archive(root: str | Path) -> Path:
     return spool.with_name(f"{spool.name}-interrupted")
 
 
+def park_interrupted_directory(
+    root: str | Path,
+    directory: Path,
+    *,
+    record: dict[str, object],
+    key_provider: KeyProvider,
+) -> Path:
+    """Record why captured frames were set aside, then move them out of the spool.
+
+    An existing record is kept: it was written closer to the failure.  If the
+    record cannot be written the directory stays where it is.
+    """
+
+    if not (directory / INTERRUPTED_ATTEMPT_RECORD).is_file():
+        atomic_write(
+            directory / INTERRUPTED_ATTEMPT_RECORD,
+            SensitiveBlobCodec(key_provider).encrypt(
+                json.dumps(record).encode("utf-8"),
+                context=f"interrupted-attempt:{directory.name}",
+            ),
+        )
+    archive = interrupted_attempt_archive(root)
+    archive.mkdir(exist_ok=True)
+    target = archive / directory.name
+    os.rename(directory, target)
+    fsync_directory(directory.parent)
+    fsync_directory(archive)
+    fsync_directory(archive.parent)
+    return target
+
+
 _SEALED_ATTEMPT_PROVENANCE = object()
 _SEALED_ATTEMPT_FACTORY_CAPABILITY = object()
 
@@ -221,19 +252,10 @@ class StageAttemptSpool:
             "reason": reason,
             "segment_names": [segment.path.name for segment in self._sealed_segments],
         }
-        atomic_write(
-            self._staging_directory / INTERRUPTED_ATTEMPT_RECORD,
-            SensitiveBlobCodec(self._key_provider).encrypt(
-                json.dumps(record).encode("utf-8"),
-                context=f"interrupted-attempt:{self._staging_directory.name}",
-            ),
+        self._staging_directory = park_interrupted_directory(
+            self._root,
+            self._staging_directory,
+            record=record,
+            key_provider=self._key_provider,
         )
-        archive = interrupted_attempt_archive(self._root)
-        archive.mkdir(exist_ok=True)
-        target = archive / self._staging_directory.name
-        os.rename(self._staging_directory, target)
-        fsync_directory(self._staging_directory.parent)
-        fsync_directory(archive)
-        fsync_directory(archive.parent)
-        self._staging_directory = target
         self._discarded = True

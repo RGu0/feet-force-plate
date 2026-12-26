@@ -9,7 +9,7 @@ import time
 from typing import Any, Protocol
 from uuid import UUID
 
-from client.spool.session_commit import ValidSessionStager
+from client.spool.session_commit import ValidSessionStager, park_unfinished_captures
 from client.spool.state_store import KeyProvider, StateStore
 from client.reporting.pdf import BasicReportPdfRenderer
 
@@ -208,7 +208,11 @@ class PackagedUploadRuntime:
                 self._physical_store,
                 self._key_provider,
             )
-            self._physical_store.recover_interrupted_state(recovered_at_ns=time.time_ns())
+            now_ns = time.time_ns()
+            park_unfinished_captures(
+                self._spool_root, self._key_provider, now_ns=now_ns
+            )
+            self._physical_store.recover_interrupted_state(recovered_at_ns=now_ns)
             try:
                 self._upload_scheduler.start()
             except Exception:

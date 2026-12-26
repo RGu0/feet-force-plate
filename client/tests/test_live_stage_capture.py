@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import errno
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from queue import Queue
@@ -724,6 +725,57 @@ def test_rollback_cleanup_failure_fails_closed_and_blocks_stage_retry(
     with pytest.raises(RuntimeError, match="recording session has failed"):
         gate.open_stage("one", duration_seconds=20)
     assert not (tmp_path / "spool" / ".staging" / "session-1").exists()
+    parked = tmp_path / "spool-interrupted" / "session-1"
+    assert (parked / "interrupted.json").is_file()
+    assert tuple(parked.glob("*.ffps"))
+
+
+def test_full_disk_keeps_completed_stages_and_the_current_attempt(
+    tmp_path, monkeypatch
+) -> None:
+    from client.spool import stage_attempt
+
+    capture, hardware, keys, _mailbox = _capture_fixture(tmp_path)
+    gate = StageRecordingGate(expected_stage_ids=("one", "two"))
+    gate.open_stage("one", duration_seconds=20)
+    thread, results = _start_capture(capture, gate)
+    _wait_until(lambda: len(hardware.connections) == 1)
+    _push_stage(hardware.connections[0], start_s=10, first_value=10, first_source_index=0)
+    _wait_until(lambda: gate.snapshot().stage_complete)
+    _wait_until(lambda: hardware.connections[0].closed)
+
+    stager = capture._states["session-1"].stager
+    completed = {path.name for path in stager.staging_directory.glob("*.ffps")}
+    assert completed
+
+    def disk_full(*_args, **_kwargs):
+        raise OSError(errno.ENOSPC, "No space left on device")
+
+    monkeypatch.setattr(stager._writer, "close", disk_full)
+    monkeypatch.setattr(stager, "_remove_transaction_paths", disk_full)
+    monkeypatch.setattr(stage_attempt, "atomic_write", disk_full)
+    gate.open_stage("two", duration_seconds=20)
+    _wait_until(lambda: len(hardware.connections) == 2)
+    _push_stage(hardware.connections[1], start_s=40, first_value=30, first_source_index=0)
+    outcome = results.get(timeout=3)
+    thread.join(timeout=1)
+
+    assert isinstance(outcome, FinalSessionStorageError)
+    staging = tmp_path / "spool" / ".staging" / "session-1"
+    assert completed <= {path.name for path in staging.glob("*.ffps")}
+    kept = [
+        int(frame.values[0, 0])
+        for name in completed
+        for frame in read_segment(staging / name, keys).frames
+    ]
+    assert sorted(kept) == list(range(10, 18))
+    [attempt] = (tmp_path / "spool" / ".sa").iterdir()
+    current = [
+        int(frame.values[0, 0])
+        for path in attempt.glob("*.ffps")
+        for frame in read_segment(path, keys).frames
+    ]
+    assert sorted(current) == list(range(30, 38))
 
 
 @pytest.mark.parametrize("failure_point", ("staged_frames", "quality", "commit"))
